@@ -445,8 +445,9 @@ static void visit_if(ASTNode* node) {
   int l_else = node->as.if_stmt.else_branch ? next_label() : l_end;
 
   visit(node->as.if_stmt.cond);
-  EMIT("    tst r24\n");
-  EMIT("    breq L%d\n", l_else);
+  EMIT("    or r24, r25\n");
+  EMIT("    brne .+2\n");
+  EMIT("    rjmp L%d\n", l_else);
 
   visit(node->as.if_stmt.then_branch);
 
@@ -464,9 +465,9 @@ static void visit_while(ASTNode* node) {
 
   EMIT("L%d:\n", l_start);
   visit(node->as.loop.cond);
-  // If r24 is 0, jump to end
-  EMIT("    tst r24\n");
-  EMIT("    breq L%d\n", l_end);
+  EMIT("    or r24, r25\n");
+  EMIT("    brne .+2\n");
+  EMIT("    rjmp L%d\n", l_end);
 
   visit(node->as.loop.body);
   EMIT("    rjmp L%d\n", l_start);
@@ -482,8 +483,9 @@ static void visit_for(ASTNode* node) {
   EMIT("L%d:\n", l_start);
   if (node->as.loop.cond) {
     visit(node->as.loop.cond);
-    EMIT("    tst r24\n");
-    EMIT("    breq L%d\n", l_end);
+    EMIT("    or r24, r25\n");
+    EMIT("    brne .+2\n");
+    EMIT("    rjmp L%d\n", l_end);
   }
 
   visit(node->as.loop.body);

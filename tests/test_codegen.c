@@ -142,11 +142,48 @@ int test_codegen_not() {
   return 0;
 }
 
+int test_codegen_long_branch() {
+  const char* source =
+      "int main(void) {\n"
+      "  int x = 256;\n"
+      "  if (x) {\n"
+      "    x = x + 1; x = x + 1; x = x + 1; x = x + 1;\n"
+      "    x = x + 1; x = x + 1; x = x + 1; x = x + 1;\n"
+      "  }\n"
+      "  return x;\n"
+      "}";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[8192];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  if (strstr(buffer, "or r24, r25\n    brne .+2\n    rjmp L") == NULL) {
+    fprintf(
+        stderr,
+        "FAIL: test_codegen_long_branch: expected 'or r24, r25 / brne .+2 / "
+        "rjmp L'\n"
+    );
+    ast_free_node(ast);
+    return 1;
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  printf("PASS: test_codegen_long_branch\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
   failed += test_codegen_struct_access();
   failed += test_codegen_if_and_comparisons();
   failed += test_codegen_not();
+  failed += test_codegen_long_branch();
   return failed > 0 ? 1 : 0;
 }
