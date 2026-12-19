@@ -24,7 +24,7 @@ typedef enum {
 typedef struct {
   AsmTokenType type;
   char text[32];
-  int value;
+  int32_t value;
 } AsmToken;
 
 typedef struct Symbol {
@@ -46,6 +46,7 @@ static uint32_t dasm_pc = 0;
 
 void dasm_add_symbol(const char* name, uint32_t address) {
   Symbol* s = (Symbol*)malloc(sizeof(Symbol) + strlen(name) + 1);
+  if (!s) return;
   strcpy(s->name, name);
   s->address = address;
   s->next = symbols;
@@ -54,6 +55,7 @@ void dasm_add_symbol(const char* name, uint32_t address) {
 
 static void add_fixup(const char* name, uint32_t patch_address, uint8_t type) {
   Fixup* f = (Fixup*)malloc(sizeof(Fixup) + strlen(name) + 1);
+  if (!f) return;
   strcpy(f->name, name);
   f->patch_address = patch_address;
   f->type = type;
@@ -63,13 +65,14 @@ static void add_fixup(const char* name, uint32_t patch_address, uint8_t type) {
 
 static uint32_t find_symbol(const char* name);
 
-void dasm_apply_fixups(
+int dasm_apply_fixups(
     dasm_read_page_fn read_page, dasm_write_page_fn write_page
 ) {
   Fixup* f = fixups;
   uint8_t page_buf[512];
   uint32_t current_page = 0xFFFFFFFF;
   bool page_dirty = false;
+  int status = 0;
 
   while (f) {
     uint32_t address;
@@ -80,7 +83,7 @@ void dasm_apply_fixups(
     }
 
     if (address != 0xFFFFFFFF) {
-      uint32_t patch_page = f->patch_address & ~511;
+      uint32_t patch_page = f->patch_address & ~511U;
       if (patch_page != current_page) {
         if (page_dirty && write_page) {
           write_page(current_page, page_buf);
@@ -92,15 +95,32 @@ void dasm_apply_fixups(
         page_dirty = false;
       }
 
-      uint32_t offset = f->patch_address - current_page;
-      uint16_t op = page_buf[offset] | (page_buf[offset + 1] << 8);
+      uint32_t page_off = f->patch_address - current_page;
+      uint16_t op = page_buf[page_off] | (page_buf[page_off + 1] << 8);
 
       if (f->type == 0) {  // RJMP/RCALL (12-bit relative)
-        int k = (address - (f->patch_address + 2)) / 2;
-        op |= (k & 0x0FFF);
-      } else if (f->type == 1) {  // BRLO/BRNE (7-bit relative)
-        int k = (address - (f->patch_address + 2)) / 2;
-        op |= ((k & 0x7F) << 3);
+        int32_t diff = (int32_t)(address - (f->patch_address + 2));
+        int32_t k = diff / 2;
+        if (k < -2048 || k > 2047) {
+          fprintf(
+              stderr,
+              "Assembler error: relative jump to '%s' out of range (%ld)\n",
+              f->name, (long)k
+          );
+          status = -1;
+        }
+        op |= ((uint16_t)k & 0x0FFF);
+      } else if (f->type == 1) {  // Conditional branch (7-bit relative)
+        int32_t diff = (int32_t)(address - (f->patch_address + 2));
+        int32_t k = diff / 2;
+        if (k < -64 || k > 63) {
+          fprintf(
+              stderr, "Assembler error: branch to '%s' out of range (%ld)\n",
+              f->name, (long)k
+          );
+          status = -1;
+        }
+        op |= (((uint16_t)k & 0x7F) << 3);
       } else if (f->type == 2) {  // LDI LO8
         uint8_t k = address & 0xFF;
         op |= ((k & 0xF0) << 4) | (k & 0x0F);
@@ -108,20 +128,21 @@ void dasm_apply_fixups(
         uint8_t k = (address >> 8) & 0xFF;
         op |= ((k & 0xF0) << 4) | (k & 0x0F);
       } else if (f->type == 4) {  // LDI PM_LO8
-        int offset = (address - (f->patch_address - 4)) / 2;
-        uint8_t k = offset & 0xFF;
+        int32_t rel = (int32_t)(address - (f->patch_address - 4)) / 2;
+        uint8_t k = (uint32_t)rel & 0xFF;
         op |= ((k & 0xF0) << 4) | (k & 0x0F);
       } else if (f->type == 5) {  // LDI PM_HI8
-        int offset = (address - (f->patch_address - 6)) / 2;
-        uint8_t k = (offset >> 8) & 0xFF;
+        int32_t rel = (int32_t)(address - (f->patch_address - 6)) / 2;
+        uint8_t k = ((uint32_t)rel >> 8) & 0xFF;
         op |= ((k & 0xF0) << 4) | (k & 0x0F);
       }
 
-      page_buf[offset] = op & 0xFF;
-      page_buf[offset + 1] = (op >> 8) & 0xFF;
+      page_buf[page_off] = op & 0xFF;
+      page_buf[page_off + 1] = (op >> 8) & 0xFF;
       page_dirty = true;
     } else {
-      fprintf(stderr, "Error: Undefined symbol '%s'\n", f->name);
+      fprintf(stderr, "Assembler error: undefined symbol '%s'\n", f->name);
+      status = -1;
     }
     f = f->next;
   }
@@ -129,6 +150,7 @@ void dasm_apply_fixups(
   if (page_dirty && write_page) {
     write_page(current_page, page_buf);
   }
+  return status;
 }
 
 static uint32_t find_symbol(const char* name) {
@@ -141,7 +163,7 @@ static uint32_t find_symbol(const char* name) {
 }
 
 static AsmToken next_asm_token(const char** src) {
-  while (**src && isspace(**src) && **src != '\n') (*src)++;
+  while (**src && isspace((unsigned char)**src) && **src != '\n') (*src)++;
   AsmToken t = {ASM_TOK_EOF, "", 0};
   if (**src == '\0') return t;
   if (**src == '\n') {
@@ -163,10 +185,10 @@ static AsmToken next_asm_token(const char** src) {
   const char* start = *src;
   if (**src == '.') {
     (*src)++;
-    while (isalnum(**src) || **src == '_') (*src)++;
-    int len = *src - start;
+    while (isalnum((unsigned char)**src) || **src == '_') (*src)++;
+    int len = (int)(*src - start);
     if (len > 31) len = 31;
-    strncpy(t.text, start, len);
+    memcpy(t.text, start, len);
     t.text[len] = '\0';
     if (**src == ':') {
       t.type = ASM_TOK_LABEL;
@@ -176,11 +198,11 @@ static AsmToken next_asm_token(const char** src) {
     t.type = ASM_TOK_DIRECTIVE;
     return t;
   }
-  if (isalpha(**src) || **src == '_') {
-    while (isalnum(**src) || **src == '_') (*src)++;
-    int len = *src - start;
+  if (isalpha((unsigned char)**src) || **src == '_') {
+    while (isalnum((unsigned char)**src) || **src == '_') (*src)++;
+    int len = (int)(*src - start);
     if (len > 31) len = 31;
-    strncpy(t.text, start, len);
+    memcpy(t.text, start, len);
     t.text[len] = '\0';
     if (**src == ':') {
       t.type = ASM_TOK_LABEL;
@@ -190,9 +212,9 @@ static AsmToken next_asm_token(const char** src) {
     t.type = ASM_TOK_IDENTIFIER;
     return t;
   }
-  if (isdigit(**src)) {
+  if (isdigit((unsigned char)**src)) {
     t.type = ASM_TOK_NUMBER;
-    t.value = (int)strtol(start, (char**)src, 0);
+    t.value = (int32_t)strtol(start, (char**)src, 0);
     return t;
   }
   if (**src == ',') {
@@ -230,9 +252,14 @@ static AsmToken next_asm_token(const char** src) {
 }
 
 static int get_reg(const char* text) {
-  if (!text) return -1;
-  if ((text[0] == 'r' || text[0] == 'R') && isdigit(text[1]))
-    return atoi(text + 1);
+  if (!text || !text[0]) return -1;
+  if ((text[0] == 'r' || text[0] == 'R') && isdigit((unsigned char)text[1])) {
+    char* end = NULL;
+    long reg = strtol(text + 1, &end, 10);
+    if (*end == '\0' && reg >= 0 && reg <= 31) return (int)reg;
+    return -1;
+  }
+  if (strcmp(text, "X") == 0) return 26;
   if (strcmp(text, "Y") == 0) return 28;
   if (strcmp(text, "Z") == 0) return 30;
   if (strcmp(text, "SPL") == 0) return 0x3D;
@@ -242,34 +269,49 @@ static int get_reg(const char* text) {
   return -1;
 }
 
-static int parse_expr(AsmToken* args, int* idx, int num_args) {
+static int32_t parse_signed_atom(
+    AsmToken* args, int* idx, int num_args, bool* resolved
+) {
+  int32_t sign = 1;
+  if (*idx < num_args && args[*idx].type == ASM_TOK_MINUS) {
+    sign = -1;
+    (*idx)++;
+  } else if (*idx < num_args && args[*idx].type == ASM_TOK_PLUS) {
+    (*idx)++;
+  }
+  if (*idx < num_args && args[*idx].type == ASM_TOK_NUMBER) {
+    *resolved = true;
+    return sign * args[(*idx)++].value;
+  }
+  if (*idx < num_args && args[*idx].type == ASM_TOK_IDENTIFIER) {
+    uint32_t sym = find_symbol(args[(*idx)++].text);
+    if (sym != 0xFFFFFFFF) {
+      *resolved = true;
+      return sign * (int32_t)sym;
+    }
+  }
+  *resolved = false;
+  return 0;
+}
+
+static int32_t parse_expr(AsmToken* args, int* idx, int num_args, bool* ok) {
+  *ok = false;
   if (*idx < num_args && args[*idx].type == ASM_TOK_IDENTIFIER) {
     if (strcmp(args[*idx].text, "lo8") == 0 ||
         strcmp(args[*idx].text, "hi8") == 0) {
       bool lo = (args[*idx].text[0] == 'l');
       (*idx)++;  // lo8/hi8
+      if (*idx >= num_args || args[*idx].type != ASM_TOK_LPAREN) return 0;
       (*idx)++;  // (
-      uint32_t val = 0;
-      if (*idx < num_args && args[*idx].type == ASM_TOK_NUMBER) {
-        val = args[*idx].value;
-      } else if (*idx < num_args && args[*idx].type == ASM_TOK_IDENTIFIER) {
-        val = find_symbol(args[*idx].text);
-      }
-      (*idx)++;  // symbol or number
-      (*idx)++;  // )
-      if (val == 0xFFFFFFFF) return 0;
-      return lo ? (val & 0xFF) : ((val >> 8) & 0xFF);
-    } else {
-      uint32_t val = find_symbol(args[*idx].text);
-      (*idx)++;
-      if (val == 0xFFFFFFFF) return 0;
-      return (int)val;
+      bool resolved = false;
+      int32_t val = parse_signed_atom(args, idx, num_args, &resolved);
+      if (*idx < num_args && args[*idx].type == ASM_TOK_RPAREN) (*idx)++;
+      if (!resolved) return 0;
+      *ok = true;
+      return lo ? (val & 0xFF) : (((uint32_t)val >> 8) & 0xFF);
     }
   }
-  if (*idx < num_args && args[*idx].type == ASM_TOK_NUMBER) {
-    return args[(*idx)++].value;
-  }
-  return 0;
+  return parse_signed_atom(args, idx, num_args, ok);
 }
 
 void dasm_cleanup(void) {
@@ -290,10 +332,137 @@ void dasm_init(void) {
   dasm_cleanup();
 }
 
+typedef struct {
+  const char* name;
+  uint16_t opcode;
+} OpEntry;
+
+static const OpEntry implied_ops[] = {
+    {"nop", 0x0000},   {"ret", 0x9508}, {"icall", 0x9509}, {"ijmp", 0x9409},
+    {"reti", 0x9518},  {"sei", 0x9478}, {"cli", 0x94F8},   {"sleep", 0x9588},
+    {"break", 0x9598}, {"wdr", 0x95A8},
+};
+
+static const OpEntry two_reg_ops[] = {
+    {"cpc", 0x0400}, {"sbc", 0x0800}, {"add", 0x0C00}, {"cpse", 0x1000},
+    {"cp", 0x1400},  {"sub", 0x1800}, {"adc", 0x1C00}, {"and", 0x2000},
+    {"eor", 0x2400}, {"or", 0x2800},  {"mov", 0x2C00}, {"mul", 0x9C00},
+};
+
+static const OpEntry self_reg_ops[] = {
+    {"lsl", 0x0C00},
+    {"rol", 0x1C00},
+    {"tst", 0x2000},
+    {"clr", 0x2400},
+};
+
+static const OpEntry one_reg_ops[] = {
+    {"com", 0x9400}, {"neg", 0x9401},  {"swap", 0x9402}, {"inc", 0x9403},
+    {"asr", 0x9405}, {"lsr", 0x9406},  {"ror", 0x9407},  {"dec", 0x940A},
+    {"pop", 0x900F}, {"push", 0x920F},
+};
+
+static const OpEntry imm_reg_ops[] = {
+    {"cpi", 0x3000}, {"sbci", 0x4000}, {"subi", 0x5000},
+    {"ori", 0x6000}, {"sbr", 0x6000},  {"andi", 0x7000},
+};
+
+static const OpEntry branch_ops[] = {
+    {"brlo", 0xF000}, {"brcs", 0xF000}, {"breq", 0xF001}, {"brmi", 0xF002},
+    {"brlt", 0xF004}, {"brsh", 0xF400}, {"brcc", 0xF400}, {"brne", 0xF401},
+    {"brpl", 0xF402}, {"brge", 0xF404},
+};
+
+static bool find_op(
+    const OpEntry* table, size_t count, const char* name, uint16_t* out_op
+) {
+  for (size_t i = 0; i < count; i++) {
+    if (strcmp(table[i].name, name) == 0) {
+      *out_op = table[i].opcode;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool parse_rel_dot(
+    AsmToken* args, int num_args, int32_t* out_k, const char* mnemonic
+) {
+  if (num_args < 1 || strcmp(args[0].text, ".") != 0) return false;
+  int byte_off = 0;
+  if (num_args >= 3 &&
+      (args[1].type == ASM_TOK_PLUS || args[1].type == ASM_TOK_MINUS) &&
+      args[2].type == ASM_TOK_NUMBER) {
+    byte_off = (args[1].type == ASM_TOK_MINUS) ? -args[2].value : args[2].value;
+  } else if (num_args != 1) {
+    fprintf(
+        stderr, "Assembler error: invalid relative offset in '%s'\n", mnemonic
+    );
+    *out_k = INT32_MAX;
+    return true;
+  }
+  if (byte_off % 2 != 0) {
+    fprintf(
+        stderr, "Assembler error: odd byte offset %d in '%s'\n", byte_off,
+        mnemonic
+    );
+    *out_k = INT32_MAX;
+    return true;
+  }
+  *out_k = byte_off / 2;
+  return true;
+}
+
+static int parse_ptr_mode(AsmToken* args, int start, int end, uint16_t* mode) {
+  int count = end - start;
+  if (count == 1) {
+    if (strcmp(args[start].text, "Z") == 0) {
+      *mode = 0x8000;
+      return 0;
+    }
+    if (strcmp(args[start].text, "Y") == 0) {
+      *mode = 0x8008;
+      return 0;
+    }
+    if (strcmp(args[start].text, "X") == 0) {
+      *mode = 0x900C;
+      return 0;
+    }
+  } else if (count == 2 && args[start + 1].type == ASM_TOK_PLUS) {
+    if (strcmp(args[start].text, "Z") == 0) {
+      *mode = 0x9001;
+      return 0;
+    }
+    if (strcmp(args[start].text, "Y") == 0) {
+      *mode = 0x9009;
+      return 0;
+    }
+    if (strcmp(args[start].text, "X") == 0) {
+      *mode = 0x900D;
+      return 0;
+    }
+  } else if (count == 2 && args[start].type == ASM_TOK_MINUS) {
+    if (strcmp(args[start + 1].text, "Z") == 0) {
+      *mode = 0x9002;
+      return 0;
+    }
+    if (strcmp(args[start + 1].text, "Y") == 0) {
+      *mode = 0x900A;
+      return 0;
+    }
+    if (strcmp(args[start + 1].text, "X") == 0) {
+      *mode = 0x900E;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+#define MAX_ASM_ARGS 16
+
 int dasm_emit(const char* asm_line, uint32_t* out_inst) {
   const char* s = asm_line;
   AsmToken t;
-  int emitted_bytes = 0;
   while ((t = next_asm_token(&s)).type != ASM_TOK_EOF) {
     if (t.type == ASM_TOK_NEWLINE) {
       continue;
@@ -305,71 +474,155 @@ int dasm_emit(const char* asm_line, uint32_t* out_inst) {
     }
 
     if (t.type == ASM_TOK_DIRECTIVE) {
-      while (t.type != ASM_TOK_NEWLINE && t.type != ASM_TOK_EOF) {
-        t = next_asm_token(&s);
-      }
+      while (*s != '\n' && *s != '\0') s++;
       continue;
     }
 
     if (t.type == ASM_TOK_IDENTIFIER) {
       const char* temp = s;
-      while (*temp && isspace(*temp) && *temp != '\n') temp++;
+      while (*temp && isspace((unsigned char)*temp) && *temp != '\n') temp++;
       if (*temp == '=') {
         s = temp + 1;
         AsmToken val_tok = next_asm_token(&s);
         if (val_tok.type == ASM_TOK_NUMBER) {
           dasm_add_symbol(t.text, val_tok.value);
+        } else {
+          fprintf(
+              stderr, "Assembler error: expected number in assignment '%s'\n",
+              t.text
+          );
+          return -1;
         }
-        while (t.type != ASM_TOK_NEWLINE && t.type != ASM_TOK_EOF) {
-          t = next_asm_token(&s);
-        }
+        while (*s != '\n' && *s != '\0') s++;
         continue;
       }
 
       char mnemonic[32];
       strcpy(mnemonic, t.text);
-      AsmToken args[10];
+      AsmToken args[MAX_ASM_ARGS] = {0};
       int num_args = 0;
       while ((t = next_asm_token(&s)).type != ASM_TOK_NEWLINE &&
              t.type != ASM_TOK_EOF) {
-        if (t.type != ASM_TOK_COMMA) args[num_args++] = t;
+        if (t.type != ASM_TOK_COMMA) {
+          if (num_args >= MAX_ASM_ARGS) {
+            fprintf(
+                stderr, "Assembler error: too many tokens for '%s'\n", mnemonic
+            );
+            return -1;
+          }
+          args[num_args++] = t;
+        }
       }
 
+      uint32_t inst32 = 0;
       uint16_t op = 0;
+      int emitted_bytes = 2;
       bool encoded = false;
-      int arg_idx = 0;
+      uint16_t base_op = 0;
 
-      if (strcmp(mnemonic, "ldi") == 0) {
-        int d = get_reg(args[0].text);
-        arg_idx = 1;
+      if (find_op(
+              implied_ops, sizeof(implied_ops) / sizeof(implied_ops[0]),
+              mnemonic, &base_op
+          )) {
+        if (num_args != 0) {
+          fprintf(
+              stderr, "Assembler error: '%s' takes no operands\n", mnemonic
+          );
+          return -1;
+        }
+        op = base_op;
+        encoded = true;
+      } else if (
+          find_op(
+              two_reg_ops, sizeof(two_reg_ops) / sizeof(two_reg_ops[0]),
+              mnemonic, &base_op
+          )
+      ) {
+        int d = (num_args >= 2) ? get_reg(args[0].text) : -1;
+        int r = (num_args >= 2) ? get_reg(args[1].text) : -1;
+        if (num_args != 2 || d < 0 || d > 31 || r < 0 || r > 31) {
+          fprintf(
+              stderr, "Assembler error: invalid registers for '%s'\n", mnemonic
+          );
+          return -1;
+        }
+        op = base_op | ((r & 0x10) << 5) | ((d & 0x1F) << 4) | (r & 0x0F);
+        encoded = true;
+      } else if (
+          find_op(
+              self_reg_ops, sizeof(self_reg_ops) / sizeof(self_reg_ops[0]),
+              mnemonic, &base_op
+          )
+      ) {
+        int d = (num_args == 1) ? get_reg(args[0].text) : -1;
+        if (d < 0 || d > 31) {
+          fprintf(
+              stderr, "Assembler error: invalid register for '%s'\n", mnemonic
+          );
+          return -1;
+        }
+        op = base_op | ((d & 0x10) << 5) | ((d & 0x1F) << 4) | (d & 0x0F);
+        encoded = true;
+      } else if (
+          find_op(
+              one_reg_ops, sizeof(one_reg_ops) / sizeof(one_reg_ops[0]),
+              mnemonic, &base_op
+          )
+      ) {
+        int d = (num_args == 1) ? get_reg(args[0].text) : -1;
+        if (d < 0 || d > 31) {
+          fprintf(
+              stderr, "Assembler error: invalid register for '%s'\n", mnemonic
+          );
+          return -1;
+        }
+        op = base_op | ((d & 0x1F) << 4);
+        encoded = true;
+      } else if (strcmp(mnemonic, "ldi") == 0) {
+        int d = (num_args >= 2) ? get_reg(args[0].text) : -1;
+        if (d < 16 || d > 31) {
+          fprintf(stderr, "Assembler error: 'ldi' requires r16..r31\n");
+          return -1;
+        }
+        int arg_idx = 1;
         int k = 0;
-        int fixup_type = 2;  // lo8 default
         if (args[1].type == ASM_TOK_IDENTIFIER) {
           if (strcmp(args[1].text, "lo8") == 0 ||
               strcmp(args[1].text, "hi8") == 0) {
             bool lo = (args[1].text[0] == 'l');
-            fixup_type = lo ? 2 : 3;
-            // args[2] is '('
+            int fixup_type = lo ? 2 : 3;
+            if (num_args < 5 || args[2].type != ASM_TOK_LPAREN) {
+              fprintf(stderr, "Assembler error: malformed lo8/hi8 in 'ldi'\n");
+              return -1;
+            }
             if (args[3].type == ASM_TOK_IDENTIFIER &&
                 strcmp(args[3].text, "pm") == 0) {
+              if (num_args < 6 || !args[5].text[0]) {
+                fprintf(stderr, "Assembler error: malformed pm() in 'ldi'\n");
+                return -1;
+              }
               fixup_type = lo ? 4 : 5;
               const char* target = args[5].text;
               uint32_t val = find_symbol(target);
               if (val == 0xFFFFFFFF) {
                 add_fixup(target, dasm_pc, fixup_type);
               } else {
-                int offset = (val - (dasm_pc - (lo ? 4 : 6))) / 2;
-                k = lo ? (offset & 0xFF) : ((offset >> 8) & 0xFF);
+                int32_t rel = (int32_t)(val - (dasm_pc - (lo ? 4U : 6U))) / 2;
+                k = lo ? (rel & 0xFF) : (((uint32_t)rel >> 8) & 0xFF);
               }
-            } else if (args[3].type == ASM_TOK_IDENTIFIER) {
-              uint32_t val = find_symbol(args[3].text);
-              if (val == 0xFFFFFFFF) {
-                add_fixup(args[3].text, dasm_pc, fixup_type);
-              } else {
-                k = lo ? (val & 0xFF) : ((val >> 8) & 0xFF);
+            } else {
+              bool ok = false;
+              k = parse_expr(args, &arg_idx, num_args, &ok);
+              if (!ok) {
+                if (args[3].type == ASM_TOK_IDENTIFIER) {
+                  add_fixup(args[3].text, dasm_pc, fixup_type);
+                } else {
+                  fprintf(
+                      stderr, "Assembler error: invalid operand in 'ldi'\n"
+                  );
+                  return -1;
+                }
               }
-            } else if (args[3].type == ASM_TOK_NUMBER) {
-              k = lo ? (args[3].value & 0xFF) : ((args[3].value >> 8) & 0xFF);
             }
           } else {
             uint32_t val = find_symbol(args[1].text);
@@ -380,179 +633,285 @@ int dasm_emit(const char* asm_line, uint32_t* out_inst) {
             }
           }
         } else {
-          k = parse_expr(args, &arg_idx, num_args);
+          bool ok = false;
+          k = parse_expr(args, &arg_idx, num_args, &ok);
+          if (!ok) {
+            fprintf(stderr, "Assembler error: invalid immediate for 'ldi'\n");
+            return -1;
+          }
         }
 
         op = 0xE000 | ((k & 0xF0) << 4) | ((d & 0x0F) << 4) | (k & 0x0F);
         encoded = true;
       } else if (
-          strcmp(mnemonic, "rcall") == 0 || strcmp(mnemonic, "rjmp") == 0
+          find_op(
+              imm_reg_ops, sizeof(imm_reg_ops) / sizeof(imm_reg_ops[0]),
+              mnemonic, &base_op
+          )
       ) {
-        uint32_t target = find_symbol(args[0].text);
-        int k = 0;
-        if (target == 0xFFFFFFFF) {
-          add_fixup(args[0].text, dasm_pc, 0);
-        } else {
-          k = (target - (dasm_pc + 2)) / 2;
+        int d = (num_args >= 2) ? get_reg(args[0].text) : -1;
+        if (d < 16 || d > 31) {
+          fprintf(
+              stderr, "Assembler error: '%s' requires r16..r31\n", mnemonic
+          );
+          return -1;
         }
-        op = (strcmp(mnemonic, "rcall") == 0 ? 0xD000 : 0xC000) | (k & 0x0FFF);
+        int arg_idx = 1;
+        bool ok = false;
+        int k = parse_expr(args, &arg_idx, num_args, &ok);
+        if (!ok) {
+          fprintf(
+              stderr, "Assembler error: invalid immediate for '%s'\n", mnemonic
+          );
+          return -1;
+        }
+        op = base_op | ((k & 0xF0) << 4) | ((d & 0x0F) << 4) | (k & 0x0F);
         encoded = true;
       } else if (
-          strcmp(mnemonic, "brlo") == 0 || strcmp(mnemonic, "brne") == 0 ||
-          strcmp(mnemonic, "breq") == 0 || strcmp(mnemonic, "brlt") == 0
+          strcmp(mnemonic, "rcall") == 0 || strcmp(mnemonic, "rjmp") == 0
       ) {
-        uint32_t target = find_symbol(args[0].text);
-        int k = 0;
-        if (target == 0xFFFFFFFF) {
-          add_fixup(args[0].text, dasm_pc, 1);
-        } else {
-          k = (target - (dasm_pc + 2)) / 2;
+        if (num_args < 1) {
+          fprintf(
+              stderr, "Assembler error: missing target for '%s'\n", mnemonic
+          );
+          return -1;
         }
-        if (strcmp(mnemonic, "brlo") == 0)
-          op = 0xF000 | ((k & 0x7F) << 3);
-        else if (strcmp(mnemonic, "brne") == 0)
-          op = 0xF401 | ((k & 0x7F) << 3);
-        else if (strcmp(mnemonic, "breq") == 0)
-          op = 0xF001 | ((k & 0x7F) << 3);
-        else if (strcmp(mnemonic, "brlt") == 0)
-          op = 0xF004 | ((k & 0x7F) << 3);
+        int32_t k = 0;
+        if (parse_rel_dot(args, num_args, &k, mnemonic)) {
+          if (k == INT32_MAX) return -1;
+        } else {
+          if (!args[0].text[0]) {
+            fprintf(
+                stderr, "Assembler error: invalid target for '%s'\n", mnemonic
+            );
+            return -1;
+          }
+          uint32_t target = find_symbol(args[0].text);
+          if (target == 0xFFFFFFFF) {
+            add_fixup(args[0].text, dasm_pc, 0);
+          } else {
+            k = (int32_t)(target - (dasm_pc + 2)) / 2;
+          }
+        }
+        if (k < -2048 || k > 2047) {
+          fprintf(
+              stderr, "Assembler error: '%s' offset %ld out of range\n",
+              mnemonic, (long)k
+          );
+          return -1;
+        }
+        op = (strcmp(mnemonic, "rcall") == 0 ? 0xD000 : 0xC000) |
+             ((uint16_t)k & 0x0FFF);
         encoded = true;
-      } else if (strcmp(mnemonic, "cpi") == 0) {
-        int d = get_reg(args[0].text);
-        arg_idx = 1;
-        int k = parse_expr(args, &arg_idx, num_args);
-        op = 0x3000 | ((k & 0xF0) << 4) | ((d & 0x0F) << 4) | (k & 0x0F);
+      } else if (
+          find_op(
+              branch_ops, sizeof(branch_ops) / sizeof(branch_ops[0]), mnemonic,
+              &base_op
+          )
+      ) {
+        if (num_args < 1) {
+          fprintf(
+              stderr, "Assembler error: missing target for '%s'\n", mnemonic
+          );
+          return -1;
+        }
+        int32_t k = 0;
+        if (parse_rel_dot(args, num_args, &k, mnemonic)) {
+          if (k == INT32_MAX) return -1;
+        } else {
+          if (!args[0].text[0]) {
+            fprintf(
+                stderr, "Assembler error: invalid target for '%s'\n", mnemonic
+            );
+            return -1;
+          }
+          uint32_t target = find_symbol(args[0].text);
+          if (target == 0xFFFFFFFF) {
+            add_fixup(args[0].text, dasm_pc, 1);
+          } else {
+            k = (int32_t)(target - (dasm_pc + 2)) / 2;
+          }
+        }
+        if (k < -64 || k > 63) {
+          fprintf(
+              stderr, "Assembler error: '%s' offset %ld out of range\n",
+              mnemonic, (long)k
+          );
+          return -1;
+        }
+        op = base_op | (((uint16_t)k & 0x7F) << 3);
         encoded = true;
       } else if (strcmp(mnemonic, "out") == 0) {
-        arg_idx = 0;
-        int A = parse_expr(args, &arg_idx, num_args);
-        int r = get_reg(args[arg_idx].text);
+        int arg_idx = 0;
+        bool ok = false;
+        int A = parse_expr(args, &arg_idx, num_args, &ok);
+        int r = (arg_idx < num_args) ? get_reg(args[arg_idx].text) : -1;
+        if (!ok || A < 0 || A > 63 || r < 0 || r > 31) {
+          fprintf(stderr, "Assembler error: invalid operands for 'out'\n");
+          return -1;
+        }
         op = 0xB800 | ((r & 0x1F) << 4) | ((A & 0x30) << 5) | (A & 0x0F);
         encoded = true;
       } else if (strcmp(mnemonic, "in") == 0) {
-        int r = get_reg(args[0].text);
-        arg_idx = 1;
-        int A = parse_expr(args, &arg_idx, num_args);
+        int r = (num_args >= 2) ? get_reg(args[0].text) : -1;
+        int arg_idx = 1;
+        bool ok = false;
+        int A = parse_expr(args, &arg_idx, num_args, &ok);
+        if (!ok || A < 0 || A > 63 || r < 0 || r > 31) {
+          fprintf(stderr, "Assembler error: invalid operands for 'in'\n");
+          return -1;
+        }
         op = 0xB000 | ((r & 0x1F) << 4) | ((A & 0x30) << 5) | (A & 0x0F);
         encoded = true;
-      } else if (strcmp(mnemonic, "ret") == 0) {
-        op = 0x9508;
-        encoded = true;
-      } else if (strcmp(mnemonic, "icall") == 0) {
-        op = 0x9509;
-        encoded = true;
-      } else if (strcmp(mnemonic, "ijmp") == 0) {
-        op = 0x9409;
-        encoded = true;
-      } else if (strcmp(mnemonic, "push") == 0) {
-        int d = get_reg(args[0].text);
-        op = 0x920F | ((d & 0x1F) << 4);
-        encoded = true;
-      } else if (strcmp(mnemonic, "pop") == 0) {
-        int d = get_reg(args[0].text);
-        op = 0x900F | ((d & 0x1F) << 4);
+      } else if (strcmp(mnemonic, "sbi") == 0 || strcmp(mnemonic, "cbi") == 0) {
+        int arg_idx = 0;
+        bool ok_a = false, ok_b = false;
+        int A = parse_expr(args, &arg_idx, num_args, &ok_a);
+        int b = parse_expr(args, &arg_idx, num_args, &ok_b);
+        if (!ok_a || !ok_b || A < 0 || A > 31 || b < 0 || b > 7) {
+          fprintf(
+              stderr, "Assembler error: invalid operands for '%s'\n", mnemonic
+          );
+          return -1;
+        }
+        op = (strcmp(mnemonic, "sbi") == 0 ? 0x9A00 : 0x9800) |
+             ((A & 0x1F) << 3) | (b & 0x07);
         encoded = true;
       } else if (strcmp(mnemonic, "st") == 0) {
-        int r = get_reg(args[1].text);
-        op = 0x8200 | ((r & 0x1F) << 4);
-        encoded = true;
-      } else if (strcmp(mnemonic, "std") == 0) {
-        int q = 0;
-        if (num_args > 2 && args[1].type == ASM_TOK_PLUS) q = args[2].value;
-        int r = get_reg(args[num_args - 1].text);
-        int yz_bit = (strcmp(args[0].text, "Y") == 0) ? 0x0008 : 0x0000;
-        if (q == 0)
-          op = (yz_bit ? 0x8208 : 0x8200) | ((r & 0x1F) << 4);
-        else
-          op = 0x8200 | yz_bit | ((r & 0x1F) << 4) | ((q & 0x20) << 8) |
-               ((q & 0x18) << 7) | (q & 0x07);
+        int r = (num_args >= 2) ? get_reg(args[num_args - 1].text) : -1;
+        uint16_t mode = 0;
+        if (r < 0 || r > 31 ||
+            parse_ptr_mode(args, 0, num_args - 1, &mode) != 0) {
+          fprintf(stderr, "Assembler error: invalid operands for 'st'\n");
+          return -1;
+        }
+        op = mode | 0x0200 | ((r & 0x1F) << 4);
         encoded = true;
       } else if (strcmp(mnemonic, "ld") == 0) {
-        int d = get_reg(args[0].text);
-        op = 0x8000 | ((d & 0x1F) << 4);
+        int d = (num_args >= 2) ? get_reg(args[0].text) : -1;
+        uint16_t mode = 0;
+        if (d < 0 || d > 31 || parse_ptr_mode(args, 1, num_args, &mode) != 0) {
+          fprintf(stderr, "Assembler error: invalid operands for 'ld'\n");
+          return -1;
+        }
+        op = mode | ((d & 0x1F) << 4);
+        encoded = true;
+      } else if (strcmp(mnemonic, "std") == 0) {
+        if (num_args < 2) {
+          fprintf(stderr, "Assembler error: missing operands for 'std'\n");
+          return -1;
+        }
+        bool is_y = (strcmp(args[0].text, "Y") == 0);
+        bool is_z = (strcmp(args[0].text, "Z") == 0);
+        int q = 0;
+        if (num_args == 4 && args[1].type == ASM_TOK_PLUS &&
+            args[2].type == ASM_TOK_NUMBER) {
+          q = args[2].value;
+        } else if (num_args != 2) {
+          fprintf(stderr, "Assembler error: invalid displacement in 'std'\n");
+          return -1;
+        }
+        int r = get_reg(args[num_args - 1].text);
+        if ((!is_y && !is_z) || q < 0 || q > 63 || r < 0 || r > 31) {
+          fprintf(stderr, "Assembler error: invalid operands for 'std'\n");
+          return -1;
+        }
+        uint16_t yz_bit = is_y ? 0x0008 : 0x0000;
+        op = 0x8200 | yz_bit | ((r & 0x1F) << 4) | ((q & 0x20) << 8) |
+             ((q & 0x18) << 7) | (q & 0x07);
         encoded = true;
       } else if (strcmp(mnemonic, "ldd") == 0) {
+        if (num_args < 2) {
+          fprintf(stderr, "Assembler error: missing operands for 'ldd'\n");
+          return -1;
+        }
         int d = get_reg(args[0].text);
+        bool is_y = (strcmp(args[1].text, "Y") == 0);
+        bool is_z = (strcmp(args[1].text, "Z") == 0);
         int q = 0;
-        if (num_args > 3 && args[2].type == ASM_TOK_PLUS) q = args[3].value;
-        int yz_bit = (strcmp(args[1].text, "Y") == 0) ? 0x0008 : 0x0000;
-        if (q == 0)
-          op = (yz_bit ? 0x8008 : 0x8000) | ((d & 0x1F) << 4);
-        else
-          op = 0x8000 | yz_bit | ((d & 0x1F) << 4) | ((q & 0x20) << 8) |
-               ((q & 0x18) << 7) | (q & 0x07);
+        if (num_args == 4 && args[2].type == ASM_TOK_PLUS &&
+            args[3].type == ASM_TOK_NUMBER) {
+          q = args[3].value;
+        } else if (num_args != 2) {
+          fprintf(stderr, "Assembler error: invalid displacement in 'ldd'\n");
+          return -1;
+        }
+        if ((!is_y && !is_z) || q < 0 || q > 63 || d < 0 || d > 31) {
+          fprintf(stderr, "Assembler error: invalid operands for 'ldd'\n");
+          return -1;
+        }
+        uint16_t yz_bit = is_y ? 0x0008 : 0x0000;
+        op = 0x8000 | yz_bit | ((d & 0x1F) << 4) | ((q & 0x20) << 8) |
+             ((q & 0x18) << 7) | (q & 0x07);
+        encoded = true;
+      } else if (strcmp(mnemonic, "lds") == 0) {
+        int d = (num_args >= 2) ? get_reg(args[0].text) : -1;
+        int arg_idx = 1;
+        bool ok = false;
+        int32_t addr = parse_expr(args, &arg_idx, num_args, &ok);
+        if (d < 0 || d > 31 || !ok || addr < 0 || addr > 0xFFFFL) {
+          fprintf(stderr, "Assembler error: invalid operands for 'lds'\n");
+          return -1;
+        }
+        op = 0x9000 | ((d & 0x1F) << 4);
+        inst32 = ((uint32_t)(addr & 0xFFFF) << 16) | op;
+        emitted_bytes = 4;
+        encoded = true;
+      } else if (strcmp(mnemonic, "sts") == 0) {
+        int arg_idx = 0;
+        bool ok = false;
+        int32_t addr = parse_expr(args, &arg_idx, num_args, &ok);
+        int r = (arg_idx < num_args) ? get_reg(args[arg_idx].text) : -1;
+        if (r < 0 || r > 31 || !ok || addr < 0 || addr > 0xFFFFL) {
+          fprintf(stderr, "Assembler error: invalid operands for 'sts'\n");
+          return -1;
+        }
+        op = 0x9200 | ((r & 0x1F) << 4);
+        inst32 = ((uint32_t)(addr & 0xFFFF) << 16) | op;
+        emitted_bytes = 4;
         encoded = true;
       } else if (
           strcmp(mnemonic, "adiw") == 0 || strcmp(mnemonic, "sbiw") == 0
       ) {
-        int r = get_reg(args[0].text);
-        int k = args[1].value;
+        int r = (num_args == 2) ? get_reg(args[0].text) : -1;
+        int arg_idx = 1;
+        bool ok = false;
+        int k = parse_expr(args, &arg_idx, num_args, &ok);
+        if ((r != 24 && r != 26 && r != 28 && r != 30) || !ok || k < 0 ||
+            k > 63) {
+          fprintf(
+              stderr, "Assembler error: invalid operands for '%s'\n", mnemonic
+          );
+          return -1;
+        }
         int d = (r - 24) / 2;
         op = (strcmp(mnemonic, "adiw") == 0 ? 0x9600 : 0x9700) |
              ((k & 0x30) << 2) | (d << 4) | (k & 0x0F);
         encoded = true;
       } else if (strcmp(mnemonic, "movw") == 0) {
-        int d = get_reg(args[0].text) / 2;
-        int r = get_reg(args[1].text) / 2;
-        op = 0x0100 | (d << 4) | r;
-        encoded = true;
-      } else if (strcmp(mnemonic, "cp") == 0) {
-        int d = get_reg(args[0].text);
-        int r = get_reg(args[1].text);
-        op = 0x1400 | ((r & 0x10) << 5) | ((d & 0x1F) << 4) | (r & 0x0F);
-        encoded = true;
-      } else if (strcmp(mnemonic, "cpc") == 0) {
-        int d = get_reg(args[0].text);
-        int r = get_reg(args[1].text);
-        op = 0x0400 | ((r & 0x10) << 5) | ((d & 0x1F) << 4) | (r & 0x0F);
-        encoded = true;
-      } else if (strcmp(mnemonic, "clr") == 0) {
-        int d = get_reg(args[0].text);
-        op = 0x2400 | ((d & 0x10) << 5) | ((d & 0x1F) << 4) | (d & 0x0F);
-        encoded = true;
-      } else if (strcmp(mnemonic, "tst") == 0) {
-        int d = get_reg(args[0].text);
-        op = 0x2000 | ((d & 0x10) << 5) | ((d & 0x1F) << 4) | (d & 0x0F);
-        encoded = true;
-      } else if (strcmp(mnemonic, "lsl") == 0) {
-        int d = get_reg(args[0].text);
-        op = 0x0C00 | ((d & 0x10) << 5) | ((d & 0x1F) << 4) | (d & 0x0F);
-        encoded = true;
-      } else if (strcmp(mnemonic, "rol") == 0) {
-        int d = get_reg(args[0].text);
-        op = 0x1C00 | ((d & 0x10) << 5) | ((d & 0x1F) << 4) | (d & 0x0F);
-        encoded = true;
-      } else if (strcmp(mnemonic, "dec") == 0) {
-        int d = get_reg(args[0].text);
-        op = 0x940A | ((d & 0x1F) << 4);
-        encoded = true;
-      } else if (strcmp(mnemonic, "add") == 0) {
-        int d = get_reg(args[0].text);
-        int r = get_reg(args[1].text);
-        op = 0x0C00 | ((r & 0x10) << 5) | ((d & 0x1F) << 4) | (r & 0x0F);
-        encoded = true;
-      } else if (strcmp(mnemonic, "or") == 0) {
-        int d = get_reg(args[0].text);
-        int r = get_reg(args[1].text);
-        op = 0x2800 | ((r & 0x10) << 5) | ((d & 0x1F) << 4) | (r & 0x0F);
-        encoded = true;
-      } else if (strcmp(mnemonic, "adc") == 0) {
-        int d = get_reg(args[0].text);
-        int r = get_reg(args[1].text);
-        op = 0x1C00 | ((r & 0x10) << 5) | ((d & 0x1F) << 4) | (r & 0x0F);
+        int d = (num_args == 2) ? get_reg(args[0].text) : -1;
+        int r = (num_args == 2) ? get_reg(args[1].text) : -1;
+        if (d < 0 || d > 30 || (d % 2) != 0 || r < 0 || r > 30 ||
+            (r % 2) != 0) {
+          fprintf(stderr, "Assembler error: invalid registers for 'movw'\n");
+          return -1;
+        }
+        op = 0x0100 | ((d / 2) << 4) | (r / 2);
         encoded = true;
       }
 
-      if (encoded) {
-        if (out_inst) *out_inst = op;
-        dasm_pc += 2;
-        emitted_bytes = 2;
+      if (!encoded) {
+        fprintf(
+            stderr, "Assembler error: unknown instruction '%s'\n", mnemonic
+        );
+        return -1;
       }
 
-      if (encoded) {
-        return emitted_bytes;
-      }
+      if (emitted_bytes == 2) inst32 = op;
+      if (out_inst) *out_inst = inst32;
+      dasm_pc += emitted_bytes;
+      return emitted_bytes;
     }
   }
-  return emitted_bytes;
+  return 0;
 }

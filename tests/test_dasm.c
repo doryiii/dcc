@@ -114,10 +114,116 @@ int test_dasm_or() {
   return 0;
 }
 
+int test_dasm_new_opcodes() {
+  const char* source =
+      "nop\n"
+      "sei\n"
+      "cli\n"
+      "inc r24\n"
+      "sub r24, r22\n"
+      "sbc r25, r23\n"
+      "and r24, r22\n"
+      "eor r24, r22\n"
+      "mul r24, r22\n"
+      "com r25\n"
+      "neg r24\n"
+      "sbci r25, 0xFF\n"
+      "lsr r25\n"
+      "asr r25\n"
+      "ror r24\n"
+      "brne .+2\n"
+      "rjmp .-2\n"
+      "L_target:\n"
+      "brge L_target\n"
+      "brsh L_target\n";
+
+  uint8_t buffer[1024] = {0};
+  uint32_t len = 0;
+  assemble_string(source, buffer, &len);
+
+  uint16_t expected[] = {
+      0x0000,  // nop
+      0x9478,  // sei
+      0x94F8,  // cli
+      0x9583,  // inc r24
+      0x1B86,  // sub r24, r22
+      0x0B97,  // sbc r25, r23
+      0x2386,  // and r24, r22
+      0x2786,  // eor r24, r22
+      0x9F86,  // mul r24, r22
+      0x9590,  // com r25
+      0x9581,  // neg r24
+      0x4F9F,  // sbci r25, 0xFF
+      0x9596,  // lsr r25
+      0x9595,  // asr r25
+      0x9587,  // ror r24
+      0xF409,  // brne .+2 (k = +1)
+      0xCFFF,  // rjmp .-2 (k = -1)
+      0xF7FC,  // brge L_target (k = -1)
+      0xF7F0,  // brsh L_target (k = -2)
+  };
+
+  uint16_t* code = (uint16_t*)buffer;
+  size_t count = sizeof(expected) / sizeof(expected[0]);
+  if (len != count * 2) {
+    fprintf(
+        stderr, "FAIL: test_dasm_new_opcodes: expected len %zu, got %u\n",
+        count * 2, len
+    );
+    return 1;
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (code[i] != expected[i]) {
+      fprintf(
+          stderr,
+          "FAIL: test_dasm_new_opcodes[%zu]: expected 0x%04X, got 0x%04X\n", i,
+          expected[i], code[i]
+      );
+      return 1;
+    }
+  }
+  printf("PASS: test_dasm_new_opcodes\n");
+  return 0;
+}
+
+int test_dasm_errors() {
+  uint32_t inst = 0;
+  dasm_init();
+  if (dasm_emit("bogus_op r24", &inst) >= 0) {
+    fprintf(stderr, "FAIL: expected error on unknown mnemonic\n");
+    return 1;
+  }
+  if (dasm_emit("ldi r0, 1", &inst) >= 0) {
+    fprintf(stderr, "FAIL: expected error on ldi r0\n");
+    return 1;
+  }
+  if (dasm_emit("adiw r28, 64", &inst) >= 0) {
+    fprintf(stderr, "FAIL: expected error on adiw > 63\n");
+    return 1;
+  }
+
+  uint8_t buf[512] = {0};
+  host_buffer = buf;
+  dasm_init();
+  dasm_emit("rjmp missing_label", &inst);
+  buf[0] = inst & 0xFF;
+  buf[1] = (inst >> 8) & 0xFF;
+  if (dasm_apply_fixups(host_read_page, host_write_page) >= 0) {
+    fprintf(stderr, "FAIL: expected error on undefined symbol\n");
+    return 1;
+  }
+
+  dasm_cleanup();
+  printf("PASS: test_dasm_errors\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_dasm_basic();
   failed += test_dasm_labels();
   failed += test_dasm_or();
+  failed += test_dasm_new_opcodes();
+  failed += test_dasm_errors();
   return failed > 0 ? 1 : 0;
 }

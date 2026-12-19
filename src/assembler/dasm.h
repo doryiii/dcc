@@ -11,7 +11,7 @@ void dasm_init(void);
 void dasm_cleanup(void);
 void dasm_add_symbol(const char* name, uint32_t address);
 int dasm_emit(const char* asm_line, uint32_t* out_inst);
-void dasm_apply_fixups(
+int dasm_apply_fixups(
     dasm_read_page_fn read_page, dasm_write_page_fn write_page
 );
 

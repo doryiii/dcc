@@ -73,10 +73,13 @@ int main(int argc, char** argv) {
   dasm_init();
 
   char line[256];
+  int had_error = 0;
   while (fgets(line, sizeof(line), in)) {
     uint32_t inst = 0;
     int len = dasm_emit(line, &inst);
-    if (len > 0) {
+    if (len < 0) {
+      had_error = 1;
+    } else if (len > 0) {
       for (int i = 0; i < len; i++) {
         output_buffer[pc + i] = (inst >> (i * 8)) & 0xFF;
       }
@@ -85,7 +88,16 @@ int main(int argc, char** argv) {
   }
   if (in != stdin) fclose(in);
 
-  dasm_apply_fixups(host_read_page, host_write_page);
+  if (dasm_apply_fixups(host_read_page, host_write_page) < 0) {
+    had_error = 1;
+  }
+
+  if (had_error) {
+    if (bin_out) fclose(bin_out);
+    if (hex_out) fclose(hex_out);
+    free(output_buffer);
+    return 1;
+  }
 
   if (bin_out) {
     fwrite(output_buffer, 1, pc, bin_out);
