@@ -3,7 +3,7 @@ CFLAGS = -Wall -Wextra -Isrc/compiler -Isrc/assembler
 COMPILER_SRC = src/compiler/lexer.c src/compiler/ast.c src/compiler/parser.c src/compiler/codegen.c src/compiler/preprocessor.c
 ASSEMBLER_SRC = src/assembler/dasm.c
 AVR_SRC = src/avr/main.c src/avr/clkctrl.c src/avr/usart.c 
-AVR_CFLAGS = -mmcu=avr128db28 -DAVR_TARGET -DF_CPU=24000000U
+AVR_CFLAGS = -mmcu=avr128db28 -DAVR_TARGET -DF_CPU=24000000U -Wl,--defsym,__flmap=1
 
 all: dcc dasm avr test_lexer test_parser test_codegen test_preprocessor test_dasm
 
