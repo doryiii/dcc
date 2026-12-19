@@ -424,6 +424,11 @@ static void visit_unary_op(ASTNode* node) {
       EMIT("    st Z, r24\n");
       EMIT("    std Z+1, r25\n");
     }
+  } else if (node->as.single_expr.op == TOK_MINUS) {
+    visit(node->as.single_expr.expr);
+    EMIT("    com r25\n");
+    EMIT("    neg r24\n");
+    EMIT("    sbci r25, 0xFF\n");
   } else if (node->as.single_expr.op == TOK_NOT) {
     visit(node->as.single_expr.expr);
     int l_true = next_label();
@@ -436,6 +441,11 @@ static void visit_unary_op(ASTNode* node) {
     EMIT("    ldi r24, 1\n");
     EMIT("L%d:\n", l_done);
     EMIT("    clr r25\n");
+  } else {
+    compiler_error(
+        "Codegen error at line %d: unsupported unary operator %s\n", node->line,
+        lexer_token_type_name(node->as.single_expr.op)
+    );
   }
 }
 
@@ -497,6 +507,46 @@ static void visit_for(ASTNode* node) {
 }
 
 static void visit_binary_op(ASTNode* node) {
+  if (node->as.binary.op == TOK_LOG_AND) {
+    int l_false = next_label();
+    int l_done = next_label();
+    visit(node->as.binary.left);
+    EMIT("    or r24, r25\n");
+    EMIT("    brne .+2\n");
+    EMIT("    rjmp L%d\n", l_false);
+    visit(node->as.binary.right);
+    EMIT("    or r24, r25\n");
+    EMIT("    brne .+2\n");
+    EMIT("    rjmp L%d\n", l_false);
+    EMIT("    ldi r24, 1\n");
+    EMIT("    rjmp L%d\n", l_done);
+    EMIT("L%d:\n", l_false);
+    EMIT("    ldi r24, 0\n");
+    EMIT("L%d:\n", l_done);
+    EMIT("    clr r25\n");
+    return;
+  }
+
+  if (node->as.binary.op == TOK_LOG_OR) {
+    int l_true = next_label();
+    int l_done = next_label();
+    visit(node->as.binary.left);
+    EMIT("    or r24, r25\n");
+    EMIT("    breq .+2\n");
+    EMIT("    rjmp L%d\n", l_true);
+    visit(node->as.binary.right);
+    EMIT("    or r24, r25\n");
+    EMIT("    breq .+2\n");
+    EMIT("    rjmp L%d\n", l_true);
+    EMIT("    ldi r24, 0\n");
+    EMIT("    rjmp L%d\n", l_done);
+    EMIT("L%d:\n", l_true);
+    EMIT("    ldi r24, 1\n");
+    EMIT("L%d:\n", l_done);
+    EMIT("    clr r25\n");
+    return;
+  }
+
   visit(node->as.binary.right);
   EMIT("    push r24\n");
   EMIT("    push r25\n");
@@ -514,6 +564,28 @@ static void visit_binary_op(ASTNode* node) {
       EMIT("    sub r24, r22\n");
       EMIT("    sbc r25, r23\n");
       break;
+    case TOK_STAR:
+      EMIT("    mul r24, r22\n");
+      EMIT("    movw r18, r0\n");
+      EMIT("    mul r24, r23\n");
+      EMIT("    add r19, r0\n");
+      EMIT("    mul r25, r22\n");
+      EMIT("    add r19, r0\n");
+      EMIT("    movw r24, r18\n");
+      EMIT("    clr r1\n");
+      break;
+    case TOK_AMP:
+      EMIT("    and r24, r22\n");
+      EMIT("    and r25, r23\n");
+      break;
+    case TOK_BIT_OR:
+      EMIT("    or r24, r22\n");
+      EMIT("    or r25, r23\n");
+      break;
+    case TOK_BIT_XOR:
+      EMIT("    eor r24, r22\n");
+      EMIT("    eor r25, r23\n");
+      break;
     case TOK_LSHIFT: {
       int l_loop = next_label();
       int l_done = next_label();
@@ -522,6 +594,23 @@ static void visit_binary_op(ASTNode* node) {
       EMIT("L%d:\n", l_loop);
       EMIT("    lsl r24\n");
       EMIT("    rol r25\n");
+      EMIT("    dec r22\n");
+      EMIT("    brne L%d\n", l_loop);
+      EMIT("L%d:\n", l_done);
+      break;
+    }
+    case TOK_RSHIFT: {
+      TypeInfo* lt = get_expr_type(node->as.binary.left);
+      bool is_unsigned =
+          lt && (lt->base == TYPE_UINT8 || lt->base == TYPE_UINT16 ||
+                 lt->base == TYPE_POINTER);
+      int l_loop = next_label();
+      int l_done = next_label();
+      EMIT("    tst r22\n");
+      EMIT("    breq L%d\n", l_done);
+      EMIT("L%d:\n", l_loop);
+      EMIT("    %s r25\n", is_unsigned ? "lsr" : "asr");
+      EMIT("    ror r24\n");
       EMIT("    dec r22\n");
       EMIT("    brne L%d\n", l_loop);
       EMIT("L%d:\n", l_done);
@@ -611,6 +700,11 @@ static void visit_binary_op(ASTNode* node) {
       EMIT("    clr r25\n");
       break;
     }
+    default:
+      compiler_error(
+          "Codegen error at line %d: unsupported binary operator %s\n",
+          node->line, lexer_token_type_name(node->as.binary.op)
+      );
   }
 }
 

@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "codegen.h"
+#include "error.h"
 #include "parser.h"
 
 static const char* test_src;
@@ -178,6 +179,80 @@ int test_codegen_long_branch() {
   return 0;
 }
 
+int test_codegen_operators() {
+  const char* source =
+      "int main(void) {\n"
+      "  int a = -5;\n"
+      "  uint16_t u = 0x8000;\n"
+      "  int m = a * 3;\n"
+      "  int sr = a >> 1;\n"
+      "  uint16_t ur = u >> 1;\n"
+      "  int b = (m & 0xFF) | (sr ^ 0x0F);\n"
+      "  if (a && (u || b)) { return b; }\n"
+      "  return ur;\n"
+      "}";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[8192];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  const char* required[] = {
+      "com r25\n    neg r24\n    sbci r25, 0xFF",
+      "mul r24, r22",
+      "asr r25\n    ror r24",
+      "lsr r25\n    ror r24",
+      "and r24, r22\n    and r25, r23",
+      "or r24, r22\n    or r25, r23",
+      "eor r24, r22\n    eor r25, r23",
+      "breq .+2\n    rjmp L",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(
+          stderr, "FAIL: test_codegen_operators: missing '%s'\n", required[i]
+      );
+      ast_free_node(ast);
+      return 1;
+    }
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+
+  // Division should report an unsupported binary operator error
+  test_src = "int main(void) { return 10 / 2; }";
+  jmp_buf err_buf;
+  compiler_set_error_buf(&err_buf);
+  int caught = 0;
+  if (setjmp(err_buf) != 0) {
+    caught = 1;
+    codegen_cleanup();
+    parser_cleanup();
+    ast_free_all();
+    ast_free_string_pool();
+  } else {
+    ASTNode* div_ast = parse_program(test_getchar);
+    codegen_set_emit_cb(NULL);
+    codegen(div_ast);
+    ast_free_node(div_ast);
+  }
+  compiler_set_error_buf(NULL);
+  if (!caught) {
+    fprintf(stderr, "FAIL: expected error on unsupported '/' operator\n");
+    return 1;
+  }
+
+  printf("PASS: test_codegen_operators\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -185,5 +260,6 @@ int main() {
   failed += test_codegen_if_and_comparisons();
   failed += test_codegen_not();
   failed += test_codegen_long_branch();
+  failed += test_codegen_operators();
   return failed > 0 ? 1 : 0;
 }
