@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "codegen.h"
+#include "error.h"
 #include "parser.h"
 
 static const char* test_src;
@@ -71,13 +72,60 @@ int test_parser_led_blink() {
   codegen(ast);
 
   ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
   printf("PASS: test_parser_led_blink\n");
+  return 0;
+}
+
+int test_parser_error_recovery() {
+  const char* bad_source =
+      "int main(void) {\n"
+      "  int x = 1 + ;\n"
+      "  return x;\n"
+      "}\n";
+  test_src = bad_source;
+
+  jmp_buf err_buf;
+  compiler_set_error_buf(&err_buf);
+  int caught = 0;
+  if (setjmp(err_buf) != 0) {
+    caught = 1;
+    parser_cleanup();
+    codegen_cleanup();
+    ast_free_all();
+    ast_free_string_pool();
+  } else {
+    ASTNode* ast = parse_program(test_getchar);
+    ast_free_node(ast);
+  }
+  compiler_set_error_buf(NULL);
+
+  if (!caught) {
+    fprintf(stderr, "FAIL: expected syntax error to trigger longjmp\n");
+    return 1;
+  }
+
+  // Verify subsequent valid compile succeeds cleanly after recovery
+  const char* good_source = "int main(void) { return 7; }";
+  test_src = good_source;
+  ASTNode* ast = parse_program(test_getchar);
+  if (!ast || !ast->first_child) {
+    fprintf(stderr, "FAIL: compile after error recovery failed\n");
+    return 1;
+  }
+  ast_free_node(ast);
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_parser_error_recovery\n");
   return 0;
 }
 
 int main() {
   int failed = 0;
   failed += test_parser_led_blink();
+  failed += test_parser_error_recovery();
 
   if (failed == 0) {
     printf("All tests passed!\n");

@@ -123,6 +123,7 @@ TypeInfo* ast_clone_type(TypeInfo* type);
 // Memory management
 void ast_free_node(ASTNode* node);
 void ast_free_type(TypeInfo* type);
+void ast_free_all(void);
 
 // String Pool
 char* intern_string(const char* str);

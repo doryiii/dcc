@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "error.h"
 #include "lexer.h"
 
 typedef struct Symbol {
@@ -263,10 +264,10 @@ static void visit_var_decl(ASTNode* node) {
 static void visit_var_access(ASTNode* node) {
   Symbol* s = find_symbol(node->as.var.name);
   if (!s) {
-    fprintf(
-        stderr, "Codegen error: variable %s not found\n", node->as.var.name
+    compiler_error(
+        "Codegen error at line %d: variable %s not found\n", node->line,
+        node->as.var.name
     );
-    return;
   }
 
   int size = 1;
@@ -657,11 +658,10 @@ static void visit_func_call(ASTNode* node) {
   for (int i = num_args - 1; i >= 0; i--) {
     int reg = 24 - (i * 2);
     if (reg < 8) {
-      fprintf(
-          stderr, "Codegen error: Too many arguments for %s\n",
+      compiler_error(
+          "Codegen error at line %d: Too many arguments for %s\n", node->line,
           node->as.call.name
       );
-      exit(1);
     }
     EMIT("    pop r%d\n", reg + 1);
     EMIT("    pop r%d\n", reg);
@@ -757,11 +757,10 @@ static void visit(ASTNode* node) {
       visit_func_call(node);
       break;
     default:
-      fprintf(
-          stderr, "Codegen: Unsupported node type %d (line %d)\n", node->type,
+      compiler_error(
+          "Codegen: Unsupported node type %d (line %d)\n", node->type,
           node->line
       );
-      break;
   }
 }
 

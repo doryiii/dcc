@@ -49,6 +49,9 @@ int main(int argc, char** argv) {
 
   fclose(in_file);
   if (out_file != stdout) fclose(out_file);
+  codegen_cleanup();
+  parser_cleanup();
+  preprocessor_cleanup();
   ast_free_string_pool();
 
   return 0;

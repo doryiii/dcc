@@ -4,6 +4,44 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "error.h"
+
+typedef struct AllocHeader {
+  struct AllocHeader* next;
+} AllocHeader;
+
+static AllocHeader* live_allocs = NULL;
+
+static void* ast_alloc(size_t size) {
+  AllocHeader* hdr = (AllocHeader*)calloc(1, sizeof(AllocHeader) + size);
+  if (!hdr) compiler_error("Error: Out of memory\n");
+  hdr->next = live_allocs;
+  live_allocs = hdr;
+  return (void*)(hdr + 1);
+}
+
+static void ast_dealloc(void* ptr) {
+  if (!ptr) return;
+  AllocHeader* target = ((AllocHeader*)ptr) - 1;
+  AllocHeader** curr = &live_allocs;
+  while (*curr) {
+    if (*curr == target) {
+      *curr = target->next;
+      free(target);
+      return;
+    }
+    curr = &(*curr)->next;
+  }
+}
+
+void ast_free_all(void) {
+  while (live_allocs) {
+    AllocHeader* next = live_allocs->next;
+    free(live_allocs);
+    live_allocs = next;
+  }
+}
+
 typedef struct StringPoolNode {
   struct StringPoolNode* next;
   char str[];
@@ -18,6 +56,7 @@ char* intern_string(const char* str) {
   }
   StringPoolNode* new_node =
       (StringPoolNode*)malloc(sizeof(StringPoolNode) + strlen(str) + 1);
+  if (!new_node) compiler_error("Error: Out of memory\n");
   strcpy(new_node->str, str);
   new_node->next = string_pool;
   string_pool = new_node;
@@ -35,7 +74,7 @@ void ast_free_string_pool(void) {
 }
 
 ASTNode* ast_create_node(ASTNodeType type, int line) {
-  ASTNode* node = (ASTNode*)calloc(1, sizeof(ASTNode));
+  ASTNode* node = (ASTNode*)ast_alloc(sizeof(ASTNode));
   node->type = type;
   node->line = line;
   return node;
@@ -54,7 +93,7 @@ void ast_add_child(ASTNode* parent, ASTNode* child) {
 }
 
 TypeInfo* ast_create_type(BaseType base) {
-  TypeInfo* t = (TypeInfo*)calloc(1, sizeof(TypeInfo));
+  TypeInfo* t = (TypeInfo*)ast_alloc(sizeof(TypeInfo));
   t->base = base;
   return t;
 }
@@ -70,7 +109,7 @@ TypeInfo* ast_clone_type(TypeInfo* type) {
 void ast_free_type(TypeInfo* type) {
   if (!type) return;
   if (type->ptr_to) ast_free_type(type->ptr_to);
-  free(type);
+  ast_dealloc(type);
 }
 
 void ast_free_node(ASTNode* node) {
@@ -140,7 +179,7 @@ void ast_free_node(ASTNode* node) {
       break;
   }
 
-  free(node);
+  ast_dealloc(node);
 }
 
 static const char* type_to_string(TypeInfo* t) {

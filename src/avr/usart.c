@@ -45,6 +45,7 @@ void usart_console_init(uint8_t n, uint32_t baud) {
   usart_console = n;
   usart_init(n, baud);
   stdout = &usart_stdout;
+  stderr = &usart_stdout;
 }
 
 void usart_init(uint8_t n, uint32_t baud) {

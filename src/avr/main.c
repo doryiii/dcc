@@ -12,6 +12,7 @@
 #include "clkctrl.h"
 #include "codegen.h"
 #include "dasm.h"
+#include "error.h"
 #include "gpio.h"
 #include "parser.h"
 #include "preprocessor.h"
@@ -127,6 +128,9 @@ static void avr_emit_cb(const char* line) {
 #endif
   uint32_t inst;
   int len = dasm_emit(line, &inst);
+  if (len < 0) {
+    compiler_error("Assembly failed\n");
+  }
   if (len > 0) {
     for (int i = 0; i < len; i++) {
       uint32_t offset = (avr_pc - APP_START) % PROGMEM_PAGE_SIZE;
@@ -141,14 +145,11 @@ static void avr_emit_cb(const char* line) {
 }
 
 
-__attribute__((noinline)) void blink_porta_7(void) {
-  PORTA.OUTTGL = 1 << 7;
-}
+__attribute__((noinline)) void blink_porta_7(void) { PORTA.OUTTGL = 1 << 7; }
 
 static void register_bootloader_symbols() {
   dasm_add_symbol(
-      "blink_porta_7",
-      (uint32_t)(uint16_t)&blink_porta_7 * 2 - APP_START
+      "blink_porta_7", (uint32_t)(uint16_t)&blink_porta_7 * 2 - APP_START
   );
   // dasm_add_symbol(
   //     "usart_console_init",
@@ -178,8 +179,8 @@ static void register_bootloader_symbols() {
   // dasm_add_symbol(
   //     "usart_getc", (uint32_t)(uint16_t)&usart_getc * 2 - APP_START
   // );
-  // dasm_add_symbol("set_clock", (uint32_t)(uint16_t)&set_clock * 2 - APP_START);
-  // dasm_add_symbol(
+  // dasm_add_symbol("set_clock", (uint32_t)(uint16_t)&set_clock * 2 -
+  // APP_START); dasm_add_symbol(
   //     "start_rtc_pit_isr",
   //     (uint32_t)(uint16_t)&start_rtc_pit_isr * 2 - APP_START
   // );
@@ -206,40 +207,73 @@ int main(void) {
   sei();
 
   _delay_ms(1000);
-  printf_P(PSTR("Enter C source ending with EOT or NULL.\r\n"));
-  printf_P(PSTR("Free RAM: %u\r\n====================\r\n"), get_free_ram());
   current_page_buf = (uint8_t*)malloc(PROGMEM_PAGE_SIZE);
-  memset(current_page_buf, 0xFF, PROGMEM_PAGE_SIZE);
-  avr_pc = APP_START;
+  static jmp_buf err_buf;
+  compiler_set_error_buf(&err_buf);
 
-  dasm_init();
-  register_bootloader_symbols();
-  preprocessor_init(console_getchar);
-  parser_init(preprocessor_getchar);
-  codegen_set_emit_cb(avr_emit_cb);
-  codegen_prologue();
+  while (1) {
+    if (setjmp(err_buf) != 0) {
+      if (!eof_reached) {
+        printf_P(
+            PSTR("Compilation failed; discarding input until EOT/NULL...\r\n")
+        );
+        while (!eof_reached) {
+          while (!usart_available(2));
+          uint8_t c = usart_getc(2);
+          if (c == '\0' || c == 0x04) eof_reached = true;
+        }
+      }
+      parser_cleanup();
+      dasm_cleanup();
+      codegen_cleanup();
+      preprocessor_cleanup();
+      ast_free_all();
+      ast_free_string_pool();
+      usart_tx_flush(2);
+    }
 
-  ASTNode* decl;
-  while ((decl = parse_top_level_declaration()) != NULL) {
-    codegen_top_level(decl);
-    ast_free_node(decl);
+    eof_reached = false;
+    memset(current_page_buf, 0xFF, PROGMEM_PAGE_SIZE);
+    avr_pc = APP_START;
+
+    printf_P(PSTR("Enter C source ending with EOT or NULL.\r\n"));
+    printf_P(PSTR("Free RAM: %u\r\n====================\r\n"), get_free_ram());
+
+    dasm_init();
+    register_bootloader_symbols();
+    preprocessor_init(console_getchar);
+    parser_init(preprocessor_getchar);
+    codegen_set_emit_cb(avr_emit_cb);
+    codegen_prologue();
+
+    ASTNode* decl;
+    while ((decl = parse_top_level_declaration()) != NULL) {
+      codegen_top_level(decl);
+      ast_free_node(decl);
+    }
+
+    // Flush any remaining partial page
+    uint32_t offset = (avr_pc - APP_START) % PROGMEM_PAGE_SIZE;
+    if (offset > 0) {
+      write_page(avr_pc - offset, current_page_buf);
+    }
+    printf_P(PSTR("\r\nCodegen RAM low watermark: %u\r\n"), get_free_ram());
+
+    printf_P(PSTR("Code generation done. Applying fixups...\r\n"));
+    if (dasm_apply_fixups(dasm_read_page_cb, dasm_write_page_cb) < 0) {
+      compiler_error("Fixup resolution failed\n");
+    }
+    break;
   }
 
-  // Flush any remaining partial page
-  uint32_t offset = (avr_pc - APP_START) % PROGMEM_PAGE_SIZE;
-  if (offset > 0) {
-    write_page(avr_pc - offset, current_page_buf);
-  }
-  printf_P(PSTR("\r\nCodegen RAM low watermark: %u\r\n"), get_free_ram());
-
-  printf_P(PSTR("Code generation done. Applying fixups...\r\n"));
-  dasm_apply_fixups(dasm_read_page_cb, dasm_write_page_cb);
+  compiler_set_error_buf(NULL);
 
   // Cleanup dynamically allocated memory before jumping
   parser_cleanup();
   dasm_cleanup();
   codegen_cleanup();
   preprocessor_cleanup();
+  ast_free_all();
   ast_free_string_pool();
   free(current_page_buf);
   current_page_buf = NULL;

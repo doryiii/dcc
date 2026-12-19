@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "error.h"
+
 static Token current_token;
 
 static void advance_token() {
@@ -15,11 +17,10 @@ static void match(TokenType type) {
   if (current_token.type == type) {
     advance_token();
   } else {
-    fprintf(
-        stderr, "Error at line %d: Expected %s, got %s\n", current_token.line,
+    compiler_error(
+        "Error at line %d: Expected %s, got %s\n", current_token.line,
         lexer_token_type_name(type), lexer_token_type_name(current_token.type)
     );
-    exit(1);
   }
 }
 
@@ -51,8 +52,9 @@ static TypeInfo* parse_type() {
       t->struct_name = intern_string(current_token.text);
       advance_token();
     } else {
-      fprintf(stderr, "Error: Expected struct name\n");
-      exit(1);
+      compiler_error(
+          "Error at line %d: Expected struct name\n", current_token.line
+      );
     }
   } else {
     return NULL;
@@ -94,11 +96,9 @@ static ASTNode* parse_primary() {
       match(TOK_RPAREN);
     }
   } else {
-    fprintf(
-        stderr, "Error at line %d: Expected primary expression\n",
-        current_token.line
+    compiler_error(
+        "Error at line %d: Expected primary expression\n", current_token.line
     );
-    exit(1);
   }
   return node;
 }
@@ -114,8 +114,10 @@ static ASTNode* parse_postfix() {
         access->as.member.member_name = intern_string(current_token.text);
         advance_token();
       } else {
-        fprintf(stderr, "Error: Expected field name after '.'\n");
-        exit(1);
+        compiler_error(
+            "Error at line %d: Expected field name after '.'\n",
+            current_token.line
+        );
       }
       node = access;
     } else if (check(TOK_INC) || check(TOK_DEC)) {
@@ -126,11 +128,10 @@ static ASTNode* parse_postfix() {
       node = post;
     } else if (check(TOK_LPAREN)) {
       if (node->type != AST_VAR_ACCESS) {
-        fprintf(
-            stderr, "Error at line %d: Indirect function calls not supported\n",
+        compiler_error(
+            "Error at line %d: Indirect function calls not supported\n",
             current_token.line
         );
-        exit(1);
       }
       ASTNode* call_node = ast_create_node(AST_FUNC_CALL, current_token.line);
       call_node->as.call.name = node->as.var.name;
@@ -325,8 +326,10 @@ static ASTNode* parse_block() {
         decl->as.decl.name = intern_string(current_token.text);
         advance_token();
       } else {
-        fprintf(stderr, "Error: Expected identifier in var decl\n");
-        exit(1);
+        compiler_error(
+            "Error at line %d: Expected identifier in var decl\n",
+            current_token.line
+        );
       }
       if (check(TOK_ASSIGN)) {
         advance_token();
@@ -418,16 +421,18 @@ static ASTNode* parse_statement() {
       node->as.inline_asm.asm_text = intern_string(current_token.text);
       advance_token();
     } else {
-      fprintf(stderr, "Error: expected string literal in __asm__\n");
-      exit(1);
+      compiler_error(
+          "Error at line %d: expected string literal in __asm__\n",
+          current_token.line
+      );
     }
 
     // Optional colons for inputs/outputs/clobbers (ignoring them for now)
-    while (check(TOK_SEMICOLON) == false && check(TOK_RPAREN) == false) {
+    while (!check(TOK_SEMICOLON) && !check(TOK_RPAREN) && !check(TOK_EOF)) {
       if (check(TOK_COLON)) {
         advance_token();
         // Skip until next colon or RPAREN
-        while (check(TOK_COLON) == false && check(TOK_RPAREN) == false) {
+        while (!check(TOK_COLON) && !check(TOK_RPAREN) && !check(TOK_EOF)) {
           advance_token();
         }
       } else {
@@ -471,8 +476,9 @@ static ASTNode* parse_declaration() {
       while (!check(TOK_RBRACE) && !check(TOK_EOF)) {
         TypeInfo* mem_type = parse_type();
         if (!mem_type) {
-          fprintf(stderr, "Error: expected type in struct\n");
-          exit(1);
+          compiler_error(
+              "Error at line %d: expected type in struct\n", current_token.line
+          );
         }
         ASTNode* mem = ast_create_node(AST_VAR_DECL, current_token.line);
         mem->as.decl.var_type = mem_type;
@@ -480,8 +486,10 @@ static ASTNode* parse_declaration() {
           mem->as.decl.name = intern_string(current_token.text);
           advance_token();
         } else {
-          fprintf(stderr, "Error: expected identifier in struct member\n");
-          exit(1);
+          compiler_error(
+              "Error at line %d: expected identifier in struct member\n",
+              current_token.line
+          );
         }
 
         if (check(TOK_LBRACKET)) {
@@ -502,17 +510,18 @@ static ASTNode* parse_declaration() {
       match(TOK_SEMICOLON);
       return node;
     } else {
-      fprintf(stderr, "Error: Only struct definitions supported right now\n");
-      exit(1);
+      compiler_error(
+          "Error at line %d: Only struct definitions supported right now\n",
+          current_token.line
+      );
     }
   }
 
   TypeInfo* type = parse_type();
   if (!type) {
-    fprintf(
-        stderr, "Error at line %d: Expected declaration\n", current_token.line
+    compiler_error(
+        "Error at line %d: Expected declaration\n", current_token.line
     );
-    exit(1);
   }
 
   if (check(TOK_IDENTIFIER)) {
@@ -534,14 +543,22 @@ static ASTNode* parse_declaration() {
       } else {
         while (!check(TOK_RPAREN) && !check(TOK_EOF)) {
           TypeInfo* ptype = parse_type();
+          if (!ptype) {
+            compiler_error(
+                "Error at line %d: expected parameter type\n",
+                current_token.line
+            );
+          }
           ASTNode* pdecl = ast_create_node(AST_VAR_DECL, current_token.line);
           pdecl->as.decl.var_type = ptype;
           if (check(TOK_IDENTIFIER)) {
             pdecl->as.decl.name = intern_string(current_token.text);
             advance_token();
           } else {
-            fprintf(stderr, "Error: expected parameter name\n");
-            exit(1);
+            compiler_error(
+                "Error at line %d: expected parameter name\n",
+                current_token.line
+            );
           }
           ast_add_child(node, pdecl);
           if (check(TOK_COMMA)) advance_token();
@@ -559,8 +576,7 @@ static ASTNode* parse_declaration() {
       return node;
     }
   }
-  fprintf(stderr, "Error: expected identifier\n");
-  exit(1);
+  compiler_error("Error at line %d: expected identifier\n", current_token.line);
 }
 
 void parser_cleanup(void) {
