@@ -316,11 +316,76 @@ static TypeInfo* get_expr_type(ASTNode* node) {
         if (t && t->base == TYPE_STRUCT)
           return t;  // Lenient handling for the user's specific syntax
       }
+      if (node->as.single_expr.op == TOK_INC ||
+          node->as.single_expr.op == TOK_DEC) {
+        return get_expr_type(node->as.single_expr.expr);
+      }
       break;
     default:
       break;
   }
   return NULL;
+}
+
+static bool is_unsigned_expr(ASTNode* node) {
+  if (!node) return false;
+  TypeInfo* t = get_expr_type(node);
+  if (t) {
+    // uint8_t (0..255) promotes to signed 16-bit int in C; uint16_t and
+    // pointers require unsigned 16-bit comparisons.
+    return t->base == TYPE_UINT16 || t->base == TYPE_POINTER;
+  }
+  switch (node->type) {
+    case AST_NUMBER:
+      return ((uint16_t)node->as.number.int_val & 0x8000U) != 0;
+    case AST_UNARY_OP:
+      if (node->as.single_expr.op == TOK_AMP) return true;
+      if (node->as.single_expr.op == TOK_MINUS ||
+          node->as.single_expr.op == TOK_INC ||
+          node->as.single_expr.op == TOK_DEC) {
+        return is_unsigned_expr(node->as.single_expr.expr);
+      }
+      return false;
+    case AST_BINARY_OP:
+      switch (node->as.binary.op) {
+        case TOK_PLUS:
+        case TOK_MINUS:
+        case TOK_STAR:
+        case TOK_AMP:
+        case TOK_BIT_OR:
+        case TOK_BIT_XOR:
+          return is_unsigned_expr(node->as.binary.left) ||
+                 is_unsigned_expr(node->as.binary.right);
+        case TOK_LSHIFT:
+        case TOK_RSHIFT:
+          return is_unsigned_expr(node->as.binary.left);
+        default:
+          return false;
+      }
+    case AST_ASSIGN:
+      return is_unsigned_expr(node->as.binary.left);
+    default:
+      return false;
+  }
+}
+
+static void emit_comparison(bool swap_operands, const char* branch_op) {
+  int l_true = next_label();
+  int l_done = next_label();
+  if (swap_operands) {
+    EMIT("    cp r22, r24\n");
+    EMIT("    cpc r23, r25\n");
+  } else {
+    EMIT("    cp r24, r22\n");
+    EMIT("    cpc r25, r23\n");
+  }
+  EMIT("    %s L%d\n", branch_op, l_true);
+  EMIT("    ldi r24, 0\n");
+  EMIT("    rjmp L%d\n", l_done);
+  EMIT("L%d:\n", l_true);
+  EMIT("    ldi r24, 1\n");
+  EMIT("L%d:\n", l_done);
+  EMIT("    clr r25\n");
 }
 
 static void visit_lvalue(ASTNode* node) {
@@ -616,90 +681,27 @@ static void visit_binary_op(ASTNode* node) {
       EMIT("L%d:\n", l_done);
       break;
     }
-    case TOK_LT: {
-      int l_true = next_label();
-      int l_done = next_label();
-      EMIT("    cp r24, r22\n");
-      EMIT("    cpc r25, r23\n");
-      EMIT("    brlt L%d\n", l_true);
-      EMIT("    ldi r24, 0\n");
-      EMIT("    rjmp L%d\n", l_done);
-      EMIT("L%d:\n", l_true);
-      EMIT("    ldi r24, 1\n");
-      EMIT("L%d:\n", l_done);
-      EMIT("    clr r25\n");
-      break;
-    }
-    case TOK_GT: {
-      int l_true = next_label();
-      int l_done = next_label();
-      EMIT("    cp r22, r24\n");
-      EMIT("    cpc r23, r25\n");
-      EMIT("    brlt L%d\n", l_true);
-      EMIT("    ldi r24, 0\n");
-      EMIT("    rjmp L%d\n", l_done);
-      EMIT("L%d:\n", l_true);
-      EMIT("    ldi r24, 1\n");
-      EMIT("L%d:\n", l_done);
-      EMIT("    clr r25\n");
-      break;
-    }
-    case TOK_LE: {
-      int l_true = next_label();
-      int l_done = next_label();
-      EMIT("    cp r22, r24\n");
-      EMIT("    cpc r23, r25\n");
-      EMIT("    brge L%d\n", l_true);
-      EMIT("    ldi r24, 0\n");
-      EMIT("    rjmp L%d\n", l_done);
-      EMIT("L%d:\n", l_true);
-      EMIT("    ldi r24, 1\n");
-      EMIT("L%d:\n", l_done);
-      EMIT("    clr r25\n");
-      break;
-    }
+    case TOK_LT:
+    case TOK_GT:
+    case TOK_LE:
     case TOK_GE: {
-      int l_true = next_label();
-      int l_done = next_label();
-      EMIT("    cp r24, r22\n");
-      EMIT("    cpc r25, r23\n");
-      EMIT("    brge L%d\n", l_true);
-      EMIT("    ldi r24, 0\n");
-      EMIT("    rjmp L%d\n", l_done);
-      EMIT("L%d:\n", l_true);
-      EMIT("    ldi r24, 1\n");
-      EMIT("L%d:\n", l_done);
-      EMIT("    clr r25\n");
+      bool unsig = is_unsigned_expr(node->as.binary.left) ||
+                   is_unsigned_expr(node->as.binary.right);
+      bool swap =
+          (node->as.binary.op == TOK_GT || node->as.binary.op == TOK_LE);
+      bool ge_or_le =
+          (node->as.binary.op == TOK_GE || node->as.binary.op == TOK_LE);
+      const char* br =
+          ge_or_le ? (unsig ? "brsh" : "brge") : (unsig ? "brlo" : "brlt");
+      emit_comparison(swap, br);
       break;
     }
-    case TOK_EQ: {
-      int l_true = next_label();
-      int l_done = next_label();
-      EMIT("    cp r24, r22\n");
-      EMIT("    cpc r25, r23\n");
-      EMIT("    breq L%d\n", l_true);
-      EMIT("    ldi r24, 0\n");
-      EMIT("    rjmp L%d\n", l_done);
-      EMIT("L%d:\n", l_true);
-      EMIT("    ldi r24, 1\n");
-      EMIT("L%d:\n", l_done);
-      EMIT("    clr r25\n");
+    case TOK_EQ:
+      emit_comparison(false, "breq");
       break;
-    }
-    case TOK_NEQ: {
-      int l_true = next_label();
-      int l_done = next_label();
-      EMIT("    cp r24, r22\n");
-      EMIT("    cpc r25, r23\n");
-      EMIT("    brne L%d\n", l_true);
-      EMIT("    ldi r24, 0\n");
-      EMIT("    rjmp L%d\n", l_done);
-      EMIT("L%d:\n", l_true);
-      EMIT("    ldi r24, 1\n");
-      EMIT("L%d:\n", l_done);
-      EMIT("    clr r25\n");
+    case TOK_NEQ:
+      emit_comparison(false, "brne");
       break;
-    }
     default:
       compiler_error(
           "Codegen error at line %d: unsupported binary operator %s\n",

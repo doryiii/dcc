@@ -253,6 +253,53 @@ int test_codegen_operators() {
   return 0;
 }
 
+int test_codegen_unsigned_comparisons() {
+  const char* source =
+      "int main(void) {\n"
+      "  uint16_t u = 40000;\n"
+      "  int* p = (int*)0x4000;\n"
+      "  if (u < 50000) { u = u + 1; }\n"
+      "  if (u >= 40000) { u = u + 1; }\n"
+      "  if (p > (int*)0x2000) { return 1; }\n"
+      "  return 0;\n"
+      "}";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[8192];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  if (strstr(buffer, "brlo L") == NULL) {
+    fprintf(stderr, "FAIL: test_codegen_unsigned_comparisons: expected brlo\n");
+    ast_free_node(ast);
+    return 1;
+  }
+  if (strstr(buffer, "brsh L") == NULL) {
+    fprintf(stderr, "FAIL: test_codegen_unsigned_comparisons: expected brsh\n");
+    ast_free_node(ast);
+    return 1;
+  }
+  if (strstr(buffer, "brlt L") != NULL || strstr(buffer, "brge L") != NULL) {
+    fprintf(
+        stderr,
+        "FAIL: test_codegen_unsigned_comparisons: unexpected signed branch\n"
+    );
+    ast_free_node(ast);
+    return 1;
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_unsigned_comparisons\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -261,5 +308,6 @@ int main() {
   failed += test_codegen_not();
   failed += test_codegen_long_branch();
   failed += test_codegen_operators();
+  failed += test_codegen_unsigned_comparisons();
   return failed > 0 ? 1 : 0;
 }
