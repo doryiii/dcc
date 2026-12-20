@@ -5,6 +5,7 @@
 #include "codegen.h"
 #include "error.h"
 #include "parser.h"
+#include "preprocessor.h"
 
 static const char* test_src;
 static int test_getchar() {
@@ -300,6 +301,55 @@ int test_codegen_unsigned_comparisons() {
   return 0;
 }
 
+int test_codegen_isr() {
+  const char* source =
+      "#define USART2_RXC_vect __vector_38\n"
+      "#define ISR(v) void v(void)\n"
+      "ISR(USART2_RXC_vect) {\n"
+      "  uint8_t c = *(uint8_t*)0x0840;\n"
+      "  (*(uint8_t*)0x0842) = c;\n"
+      "}\n"
+      "int main(void) {\n"
+      "  __asm__(\"sei\");\n"
+      "  while (1);\n"
+      "  return 0;\n"
+      "}\n";
+  char* preprocessed = preprocess(source);
+  test_src = preprocessed;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  const char* required[] = {
+      "rjmp __vector_38\n    nop",
+      "__vector_38:\n    push r1\n    push r0\n    in r0, 0x3F ; SREG",
+      "out 0x3F, r0 ; SREG\n    pop r0\n    pop r1\n    reti",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(stderr, "FAIL: test_codegen_isr: missing '%s'\n", required[i]);
+      ast_free_node(ast);
+      free(preprocessed);
+      preprocessor_cleanup();
+      return 1;
+    }
+  }
+
+  ast_free_node(ast);
+  free(preprocessed);
+  preprocessor_cleanup();
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_isr\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -309,5 +359,6 @@ int main() {
   failed += test_codegen_long_branch();
   failed += test_codegen_operators();
   failed += test_codegen_unsigned_comparisons();
+  failed += test_codegen_isr();
   return failed > 0 ? 1 : 0;
 }

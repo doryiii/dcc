@@ -34,6 +34,7 @@ typedef struct {
   int stack_offset;
   int label_count;
   char* current_func_end_label;
+  uint64_t defined_vectors;
 } CodegenState;
 
 static CodegenState state;
@@ -170,8 +171,38 @@ static int calculate_stack_size(ASTNode* node) {
   return size;
 }
 
+#define AVR128DB28_NUM_VECTORS 42
+
+static int parse_isr_vector(ASTNode* node) {
+  const char* name = node->as.decl.name;
+  if (!name || strncmp(name, "__vector_", 9) != 0) return 0;
+  char* end = NULL;
+  long vec = strtol(name + 9, &end, 10);
+  if (end == name + 9 || *end != '\0' || vec < 1 ||
+      vec >= AVR128DB28_NUM_VECTORS) {
+    compiler_error(
+        "Codegen error at line %d: invalid interrupt vector '%s' (expected "
+        "__vector_1..__vector_%d)\n",
+        node->line, name, AVR128DB28_NUM_VECTORS - 1
+    );
+  }
+  return (int)vec;
+}
+
 static void visit_func_decl(ASTNode* node) {
   clear_symbols();
+  int isr_vec = parse_isr_vector(node);
+  bool is_isr = (isr_vec > 0);
+  if (is_isr) {
+    if (node->first_child) {
+      compiler_error(
+          "Codegen error at line %d: ISR %s cannot take parameters\n",
+          node->line, node->as.decl.name
+      );
+    }
+    state.defined_vectors |= (1ULL << isr_vec);
+  }
+
   int total_stack = calculate_stack_size(node->as.decl.body);
 
   ASTNode* child = node->first_child;
@@ -181,14 +212,26 @@ static void visit_func_decl(ASTNode* node) {
   }
 
   state.stack_offset = 1;
-  char end_label[32];
-  sprintf(end_label, "L_end_%s", node->as.decl.name);
+  char end_label[64];
+  snprintf(end_label, sizeof(end_label), "L_end_%s", node->as.decl.name);
   state.current_func_end_label = end_label;
 
   EMIT(".global %s\n", node->as.decl.name);
   EMIT("%s:\n", node->as.decl.name);
 
   // Function Prologue
+  if (is_isr) {
+    EMIT("    push r1\n");
+    EMIT("    push r0\n");
+    EMIT("    in r0, 0x3F ; SREG\n");
+    EMIT("    push r0\n");
+    EMIT("    clr r1\n");
+    for (int r = 16; r <= 27; r++) {
+      EMIT("    push r%d\n", r);
+    }
+    EMIT("    push r30\n");
+    EMIT("    push r31\n");
+  }
   EMIT("    push r28\n");
   EMIT("    push r29\n");
 
@@ -243,7 +286,21 @@ static void visit_func_decl(ASTNode* node) {
 
   EMIT("    pop r29\n");
   EMIT("    pop r28\n");
-  EMIT("    ret\n\n");
+  if (is_isr) {
+    EMIT("    pop r31\n");
+    EMIT("    pop r30\n");
+    for (int r = 27; r >= 16; r--) {
+      EMIT("    pop r%d\n", r);
+    }
+    EMIT("    pop r0\n");
+    EMIT("    out 0x3F, r0 ; SREG\n");
+    EMIT("    pop r0\n");
+    EMIT("    pop r1\n");
+    EMIT("    reti\n\n");
+  } else {
+    EMIT("    ret\n\n");
+  }
+  state.current_func_end_label = NULL;
 }
 
 static void visit_var_decl(ASTNode* node) {
@@ -879,18 +936,15 @@ void codegen_cleanup(void) {
   state.structs = NULL;
 }
 
-#define AVR128DB28_NUM_VECTORS 42
-
 void codegen_prologue(void) {
   state.label_count = 0;
   state.symbols = NULL;
+  state.defined_vectors = 0;
 
   EMIT("; Interrupt Vector Table\n");
   EMIT("    rjmp __init\n");
   EMIT("    nop\n");
   for (int i = 1; i < AVR128DB28_NUM_VECTORS; i++) {
-    EMIT(".weak __vector_%d\n", i);
-    EMIT(".set __vector_%d, __bad_interrupt\n", i);
     EMIT("    rjmp __vector_%d\n", i);
     EMIT("    nop\n");
   }
@@ -919,6 +973,14 @@ void codegen_prologue(void) {
   EMIT("    rjmp L_inf_loop\n\n");
 }
 
+void codegen_epilogue(void) {
+  for (int i = 1; i < AVR128DB28_NUM_VECTORS; i++) {
+    if (!(state.defined_vectors & (1ULL << i))) {
+      EMIT(".set __vector_%d, __bad_interrupt\n", i);
+    }
+  }
+}
+
 void codegen_top_level(ASTNode* node) { visit(node); }
 
 void codegen(ASTNode* node) {
@@ -932,4 +994,5 @@ void codegen(ASTNode* node) {
   } else {
     visit(node);
   }
+  codegen_epilogue();
 }

@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     codegen_top_level(decl);
     ast_free_node(decl);
   }
+  codegen_epilogue();
 
   fclose(in_file);
   if (out_file != stdout) fclose(out_file);
