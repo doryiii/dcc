@@ -579,6 +579,10 @@ static ASTNode* parse_declaration() {
       ASTNode* node = ast_create_node(AST_VAR_DECL, current_token.line);
       node->as.decl.var_type = type;
       node->as.decl.name = name;
+      if (check(TOK_ASSIGN)) {
+        advance_token();
+        ast_add_child(node, parse_expr());
+      }
       match(TOK_SEMICOLON);
       return node;
     }

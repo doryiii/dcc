@@ -208,6 +208,7 @@ int main(void) {
       codegen_top_level(decl);
       ast_free_node(decl);
     }
+    codegen_epilogue();
 
     // Flush any remaining partial page
     uint32_t offset = (avr_pc - APP_START) % PROGMEM_PAGE_SIZE;

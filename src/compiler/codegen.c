@@ -28,10 +28,23 @@ typedef struct StructDef {
   struct StructDef* next;
 } StructDef;
 
+#define AVR128DB28_SRAM_START 0x4000
+#define AVR128DB28_SRAM_END 0x7FFF
+
+typedef struct GlobalInit {
+  uint16_t addr;
+  uint16_t value;
+  uint8_t size;
+  struct GlobalInit* next;
+} GlobalInit;
+
 typedef struct {
   Symbol* symbols;
+  Symbol* globals;
+  GlobalInit* global_inits;
   StructDef* structs;
   int stack_offset;
+  uint16_t next_global_addr;
   int label_count;
   char* current_func_end_label;
   uint64_t defined_vectors;
@@ -124,6 +137,61 @@ static void clear_symbols() {
   state.symbols = NULL;
 }
 
+static Symbol* find_global(char* name) {
+  Symbol* s = state.globals;
+  while (s) {
+    if (strcmp(s->name, name) == 0) return s;
+    s = s->next;
+  }
+  return NULL;
+}
+
+static void clear_globals() {
+  Symbol* g = state.globals;
+  while (g) {
+    Symbol* next = g->next;
+    ast_free_type(g->type);
+    free(g);
+    g = next;
+  }
+  state.globals = NULL;
+
+  GlobalInit* gi = state.global_inits;
+  while (gi) {
+    GlobalInit* next = gi->next;
+    free(gi);
+    gi = next;
+  }
+  state.global_inits = NULL;
+}
+
+static int get_type_size(TypeInfo* t, uint16_t line) {
+  if (!t) return 1;
+  switch (t->base) {
+    case TYPE_UINT8:
+      return 1;
+    case TYPE_INT:
+    case TYPE_UINT16:
+    case TYPE_POINTER:
+      return 2;
+    case TYPE_STRUCT: {
+      StructDef* sd = find_struct(t->struct_name);
+      if (!sd) {
+        compiler_error(
+            "Codegen error at line %d: unknown struct '%s'\n", line,
+            t->struct_name ? t->struct_name : "<anon>"
+        );
+      }
+      return sd->size;
+    }
+    case TYPE_VOID:
+      compiler_error(
+          "Codegen error at line %d: variable cannot have type void\n", line
+      );
+  }
+  return 1;
+}
+
 static int next_label() { return state.label_count++; }
 
 static void visit(ASTNode* node);
@@ -140,12 +208,7 @@ static int calculate_stack_size(ASTNode* node) {
   if (!node) return 0;
   int size = 0;
   if (node->type == AST_VAR_DECL) {
-    size = 1;
-    if (node->as.decl.var_type &&
-        (node->as.decl.var_type->base == TYPE_UINT16 ||
-         node->as.decl.var_type->base == TYPE_INT ||
-         node->as.decl.var_type->base == TYPE_POINTER))
-      size = 2;
+    size = get_type_size(node->as.decl.var_type, node->line);
   }
 
   ASTNode* child = node->first_child;
@@ -303,12 +366,147 @@ static void visit_func_decl(ASTNode* node) {
   state.current_func_end_label = NULL;
 }
 
+static bool is_unsigned_expr(ASTNode* node);
+
+static int16_t eval_const_expr(ASTNode* expr) {
+  if (!expr) return 0;
+  switch (expr->type) {
+    case AST_NUMBER:
+      return (int16_t)(uint16_t)expr->as.number.int_val;
+    case AST_CAST: {
+      uint16_t v = (uint16_t)eval_const_expr(expr->as.single_expr.expr);
+      TypeInfo* ct = expr->as.single_expr.var_type;
+      if (ct && ct->base == TYPE_UINT8) return (int16_t)(v & 0xFF);
+      return (int16_t)v;
+    }
+    case AST_UNARY_OP:
+      if (expr->as.single_expr.op == TOK_MINUS) {
+        return (int16_t)(-(uint16_t)eval_const_expr(expr->as.single_expr.expr));
+      }
+      if (expr->as.single_expr.op == TOK_NOT) {
+        return eval_const_expr(expr->as.single_expr.expr) == 0 ? 1 : 0;
+      }
+      if (expr->as.single_expr.op == TOK_AMP &&
+          expr->as.single_expr.expr->type == AST_VAR_ACCESS) {
+        Symbol* g = find_global(expr->as.single_expr.expr->as.var.name);
+        if (g) return (int16_t)(uint16_t)g->offset;
+      }
+      break;
+    case AST_BINARY_OP: {
+      int16_t l = eval_const_expr(expr->as.binary.left);
+      int16_t r = eval_const_expr(expr->as.binary.right);
+      uint16_t ul = (uint16_t)l;
+      uint16_t ur = (uint16_t)r;
+      bool unsig = is_unsigned_expr(expr->as.binary.left) ||
+                   is_unsigned_expr(expr->as.binary.right);
+      switch (expr->as.binary.op) {
+        case TOK_PLUS:
+          return (int16_t)(ul + ur);
+        case TOK_MINUS:
+          return (int16_t)(ul - ur);
+        case TOK_STAR:
+          return (int16_t)(ul * ur);
+        case TOK_AMP:
+          return (int16_t)(ul & ur);
+        case TOK_BIT_OR:
+          return (int16_t)(ul | ur);
+        case TOK_BIT_XOR:
+          return (int16_t)(ul ^ ur);
+        case TOK_LSHIFT:
+          return (int16_t)(ul << (ur & 15));
+        case TOK_RSHIFT:
+          return is_unsigned_expr(expr->as.binary.left)
+                     ? (int16_t)(ul >> (ur & 15))
+                     : (int16_t)(l >> (ur & 15));
+        case TOK_EQ:
+          return ul == ur;
+        case TOK_NEQ:
+          return ul != ur;
+        case TOK_LT:
+          return unsig ? (ul < ur) : (l < r);
+        case TOK_GT:
+          return unsig ? (ul > ur) : (l > r);
+        case TOK_LE:
+          return unsig ? (ul <= ur) : (l <= r);
+        case TOK_GE:
+          return unsig ? (ul >= ur) : (l >= r);
+        case TOK_LOG_AND:
+          return (ul != 0) && (ur != 0);
+        case TOK_LOG_OR:
+          return (ul != 0) || (ur != 0);
+        default:
+          break;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  compiler_error(
+      "Codegen error at line %d: global initializer must be a constant "
+      "expression\n",
+      expr->line
+  );
+}
+
+static void visit_global_var_decl(ASTNode* node) {
+  if (find_global(node->as.decl.name)) {
+    compiler_error(
+        "Codegen error at line %d: duplicate global variable '%s'\n",
+        node->line, node->as.decl.name
+    );
+  }
+
+  int size = get_type_size(node->as.decl.var_type, node->line);
+  if ((uint32_t)state.next_global_addr + (uint32_t)size > AVR128DB28_SRAM_END) {
+    compiler_error(
+        "Codegen error at line %d: global variables exceed SRAM\n", node->line
+    );
+  }
+
+  uint16_t addr = state.next_global_addr;
+  state.next_global_addr += (uint16_t)size;
+
+  Symbol* g = (Symbol*)malloc(sizeof(Symbol));
+  if (!g) compiler_error("Error: Out of memory\n");
+  g->name = intern_string(node->as.decl.name);
+  g->offset = addr;
+  g->type = ast_clone_type(node->as.decl.var_type);
+  g->next = state.globals;
+  state.globals = g;
+
+  EMIT("%s = 0x%04X\n", g->name, addr);
+
+  if (node->first_child) {
+    if (node->as.decl.var_type && node->as.decl.var_type->base == TYPE_STRUCT) {
+      compiler_error(
+          "Codegen error at line %d: struct global initializers not "
+          "supported\n",
+          node->line
+      );
+    }
+    uint16_t val = (uint16_t)eval_const_expr(node->first_child);
+    if ((size == 1 && (val & 0xFF) != 0) || (size == 2 && val != 0)) {
+      GlobalInit* gi = (GlobalInit*)malloc(sizeof(GlobalInit));
+      if (!gi) compiler_error("Error: Out of memory\n");
+      gi->addr = addr;
+      gi->value = val;
+      gi->size = (uint8_t)size;
+      gi->next = NULL;
+      GlobalInit** tail = &state.global_inits;
+      while (*tail) tail = &(*tail)->next;
+      *tail = gi;
+    }
+  }
+}
+
 static void visit_var_decl(ASTNode* node) {
-  int size = 1;
-  if (node->as.decl.var_type && (node->as.decl.var_type->base == TYPE_UINT16 ||
-                                 node->as.decl.var_type->base == TYPE_INT ||
-                                 node->as.decl.var_type->base == TYPE_POINTER))
-    size = 2;
+  if (!state.current_func_end_label) {
+    visit_global_var_decl(node);
+    return;
+  }
+
+  int size = get_type_size(node->as.decl.var_type, node->line);
 
   push_symbol(node->as.decl.name, state.stack_offset, node->as.decl.var_type);
   state.stack_offset += size;
@@ -320,24 +518,33 @@ static void visit_var_decl(ASTNode* node) {
 
 static void visit_var_access(ASTNode* node) {
   Symbol* s = find_symbol(node->as.var.name);
-  if (!s) {
+  if (s) {
+    int size = get_type_size(s->type, node->line);
+    if (size == 1) {
+      EMIT("    ldd r24, Y+%d\n", s->offset);
+      EMIT("    clr r25\n");
+    } else {
+      EMIT("    ldd r24, Y+%d\n", s->offset);
+      EMIT("    ldd r25, Y+%d\n", s->offset + 1);
+    }
+    return;
+  }
+
+  Symbol* g = find_global(node->as.var.name);
+  if (!g) {
     compiler_error(
         "Codegen error at line %d: variable %s not found\n", node->line,
         node->as.var.name
     );
   }
 
-  int size = 1;
-  if (s->type && (s->type->base == TYPE_UINT16 || s->type->base == TYPE_INT ||
-                  s->type->base == TYPE_POINTER))
-    size = 2;
-
+  int size = get_type_size(g->type, node->line);
   if (size == 1) {
-    EMIT("    ldd r24, Y+%d\n", s->offset);
+    EMIT("    lds r24, 0x%04X\n", g->offset);
     EMIT("    clr r25\n");
   } else {
-    EMIT("    ldd r24, Y+%d\n", s->offset);
-    EMIT("    ldd r25, Y+%d\n", s->offset + 1);
+    EMIT("    lds r24, 0x%04X\n", g->offset);
+    EMIT("    lds r25, 0x%04X\n", g->offset + 1);
   }
 }
 
@@ -347,6 +554,8 @@ static TypeInfo* get_expr_type(ASTNode* node) {
     case AST_VAR_ACCESS: {
       Symbol* s = find_symbol(node->as.var.name);
       if (s) return s->type;
+      Symbol* g = find_global(node->as.var.name);
+      if (g) return g->type;
       break;
     }
     case AST_CAST:
@@ -452,8 +661,14 @@ static void visit_lvalue(ASTNode* node) {
       EMIT("    movw r30, r28\n");
       if (s->offset > 0) EMIT("    adiw r30, %d\n", s->offset);
     } else {
-      EMIT("    ldi r30, lo8(%s)\n", node->as.var.name);
-      EMIT("    ldi r31, hi8(%s)\n", node->as.var.name);
+      Symbol* g = find_global(node->as.var.name);
+      if (g) {
+        EMIT("    ldi r30, 0x%02X\n", g->offset & 0xFF);
+        EMIT("    ldi r31, 0x%02X\n", (g->offset >> 8) & 0xFF);
+      } else {
+        EMIT("    ldi r30, lo8(%s)\n", node->as.var.name);
+        EMIT("    ldi r31, hi8(%s)\n", node->as.var.name);
+      }
     }
   } else if (
       node->type == AST_UNARY_OP && node->as.single_expr.op == TOK_STAR
@@ -797,6 +1012,19 @@ static void visit_asm(ASTNode* node) {
   }
 }
 
+static void emit_pic_call(const char* target) {
+  int l_get_pc = next_label();
+  EMIT("    rcall L_get_pc_%d\n", l_get_pc);
+  EMIT("L_get_pc_%d:\n", l_get_pc);
+  EMIT("    pop r31\n");
+  EMIT("    pop r30\n");
+  EMIT("    ldi r26, lo8(pm(%s - L_get_pc_%d))\n", target, l_get_pc);
+  EMIT("    ldi r27, hi8(pm(%s - L_get_pc_%d))\n", target, l_get_pc);
+  EMIT("    add r30, r26\n");
+  EMIT("    adc r31, r27\n");
+  EMIT("    icall\n");
+}
+
 static void visit_func_call(ASTNode* node) {
   ASTNode* arg = node->first_child;
   int num_args = 0;
@@ -820,20 +1048,7 @@ static void visit_func_call(ASTNode* node) {
     EMIT("    pop r%d\n", reg);
   }
 
-  int l_get_pc = next_label();
-  EMIT("    rcall L_get_pc_%d\n", l_get_pc);
-  EMIT("L_get_pc_%d:\n", l_get_pc);
-  EMIT("    pop r31\n");
-  EMIT("    pop r30\n");
-  EMIT(
-      "    ldi r26, lo8(pm(%s - L_get_pc_%d))\n", node->as.call.name, l_get_pc
-  );
-  EMIT(
-      "    ldi r27, hi8(pm(%s - L_get_pc_%d))\n", node->as.call.name, l_get_pc
-  );
-  EMIT("    add r30, r26\n");
-  EMIT("    adc r31, r27\n");
-  EMIT("    icall\n");
+  emit_pic_call(node->as.call.name);
 }
 
 static void visit(ASTNode* node) {
@@ -919,6 +1134,7 @@ static void visit(ASTNode* node) {
 
 void codegen_cleanup(void) {
   clear_symbols();
+  clear_globals();
 
   StructDef* sd = state.structs;
   while (sd) {
@@ -937,8 +1153,11 @@ void codegen_cleanup(void) {
 }
 
 void codegen_prologue(void) {
+  clear_symbols();
+  clear_globals();
   state.label_count = 0;
-  state.symbols = NULL;
+  state.next_global_addr = AVR128DB28_SRAM_START;
+  state.current_func_end_label = NULL;
   state.defined_vectors = 0;
 
   EMIT("; Interrupt Vector Table\n");
@@ -959,21 +1178,41 @@ void codegen_prologue(void) {
   EMIT("    ldi r29, 0x7F\n");
   EMIT("    out 0x3D, r28 ; SPL\n");
   EMIT("    out 0x3E, r29 ; SPH\n\n");
-  int l_get_pc = next_label();
-  EMIT("    rcall L_get_pc_%d\n", l_get_pc);
-  EMIT("L_get_pc_%d:\n", l_get_pc);
-  EMIT("    pop r31\n");
-  EMIT("    pop r30\n");
-  EMIT("    ldi r26, lo8(pm(main - L_get_pc_%d))\n", l_get_pc);
-  EMIT("    ldi r27, hi8(pm(main - L_get_pc_%d))\n", l_get_pc);
-  EMIT("    add r30, r26\n");
-  EMIT("    adc r31, r27\n");
-  EMIT("    icall\n");
+
+  EMIT("; Clear .bss\n");
+  EMIT("    ldi r26, 0x%02X\n", AVR128DB28_SRAM_START & 0xFF);
+  EMIT("    ldi r27, 0x%02X\n", (AVR128DB28_SRAM_START >> 8) & 0xFF);
+  EMIT("    ldi r24, lo8(__bss_end)\n");
+  EMIT("    ldi r25, hi8(__bss_end)\n");
+  int l_bss_loop = next_label();
+  int l_bss_done = next_label();
+  EMIT("L%d:\n", l_bss_loop);
+  EMIT("    cp r26, r24\n");
+  EMIT("    cpc r27, r25\n");
+  EMIT("    breq L%d\n", l_bss_done);
+  EMIT("    st X+, r1\n");
+  EMIT("    rjmp L%d\n", l_bss_loop);
+  EMIT("L%d:\n", l_bss_done);
+
+  emit_pic_call("__global_init");
+  emit_pic_call("main");
   EMIT("L_inf_loop:\n");
   EMIT("    rjmp L_inf_loop\n\n");
 }
 
 void codegen_epilogue(void) {
+  EMIT("__bss_end = 0x%04X\n", state.next_global_addr);
+  EMIT("__global_init:\n");
+  for (GlobalInit* gi = state.global_inits; gi != NULL; gi = gi->next) {
+    EMIT("    ldi r24, 0x%02X\n", gi->value & 0xFF);
+    EMIT("    sts 0x%04X, r24\n", gi->addr);
+    if (gi->size == 2) {
+      EMIT("    ldi r24, 0x%02X\n", (gi->value >> 8) & 0xFF);
+      EMIT("    sts 0x%04X, r24\n", gi->addr + 1);
+    }
+  }
+  EMIT("    ret\n\n");
+
   for (int i = 1; i < AVR128DB28_NUM_VECTORS; i++) {
     if (!(state.defined_vectors & (1ULL << i))) {
       EMIT(".set __vector_%d, __bad_interrupt\n", i);

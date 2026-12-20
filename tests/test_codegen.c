@@ -350,6 +350,69 @@ int test_codegen_isr() {
   return 0;
 }
 
+int test_codegen_globals() {
+  const char* source =
+      "#define USART2_RXC_vect __vector_38\n"
+      "#define ISR(v) void v(void)\n"
+      "struct Pair { uint8_t a; uint16_t b; };\n"
+      "volatile uint8_t rx_ready;\n"
+      "int counter = 0x1234;\n"
+      "int* counter_ptr = &counter;\n"
+      "struct Pair pair;\n"
+      "ISR(USART2_RXC_vect) {\n"
+      "  rx_ready = 1;\n"
+      "  counter++;\n"
+      "}\n"
+      "int main(void) {\n"
+      "  pair.b = 99;\n"
+      "  while (!rx_ready);\n"
+      "  return *counter_ptr + counter;\n"
+      "}\n";
+  char* preprocessed = preprocess(source);
+  test_src = preprocessed;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  const char* required[] = {
+      "rx_ready = 0x4000",
+      "counter = 0x4001",
+      "counter_ptr = 0x4003",
+      "pair = 0x4005",
+      "__bss_end = 0x4008",
+      "lds r24, 0x4000",
+      "lds r24, 0x4001\n    lds r25, 0x4002",
+      "__global_init:\n    ldi r24, 0x34\n    sts 0x4001, r24\n    ldi r24, "
+      "0x12\n    sts 0x4002, r24\n    ldi r24, 0x01\n    sts 0x4003, r24\n    "
+      "ldi r24, 0x40\n    sts 0x4004, r24\n    ret",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(
+          stderr, "FAIL: test_codegen_globals: missing '%s'\n", required[i]
+      );
+      ast_free_node(ast);
+      free(preprocessed);
+      preprocessor_cleanup();
+      return 1;
+    }
+  }
+
+  ast_free_node(ast);
+  free(preprocessed);
+  preprocessor_cleanup();
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_globals\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -360,5 +423,6 @@ int main() {
   failed += test_codegen_operators();
   failed += test_codegen_unsigned_comparisons();
   failed += test_codegen_isr();
+  failed += test_codegen_globals();
   return failed > 0 ? 1 : 0;
 }
