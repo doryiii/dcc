@@ -81,6 +81,43 @@ void usart_init(uint8_t n, uint32_t baud) {
   }
 }
 
+void usart_deinit(uint8_t n) {
+  if (n >= 3) return;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    dev[n]->CTRLA = 0;
+    dev[n]->CTRLB = 0;
+    dev[n]->CTRLC = USART_CMODE_ASYNCHRONOUS_gc | USART_PMODE_DISABLED_gc |
+                    USART_SBMODE_1BIT_gc | USART_CHSIZE_8BIT_gc;
+    dev[n]->BAUD = 0;
+    dev[n]->STATUS =
+        USART_TXCIF_bm | USART_RXSIF_bm | USART_ISFIF_bm | USART_BDF_bm;
+    switch (n) {
+      case 0:
+        SET_AS_INPUT(PORTA, 0);
+        WRITE_LOW(PORTA, 0);
+        break;
+      case 1:
+        SET_AS_INPUT(PORTC, 0);
+        WRITE_LOW(PORTC, 0);
+        break;
+      case 2:
+        SET_AS_INPUT(PORTF, 0);
+        WRITE_LOW(PORTF, 0);
+        break;
+    }
+  }
+  if (usart_states[n]) {
+    free(usart_states[n]->rx_buf);
+    free(usart_states[n]->tx_buf);
+    free((void*)usart_states[n]);
+    usart_states[n] = NULL;
+  }
+  if (n == usart_console) {
+    stdout = NULL;
+    stderr = NULL;
+  }
+}
+
 void usart_putc(uint8_t n, char c) {
   if (n >= 3 || !usart_states[n]) return;
   while (usart_states[n]->tx_buflen >= USART_BUFSIZE);
