@@ -879,10 +879,27 @@ void codegen_cleanup(void) {
   state.structs = NULL;
 }
 
+#define AVR128DB28_NUM_VECTORS 42
+
 void codegen_prologue(void) {
   state.label_count = 0;
   state.symbols = NULL;
 
+  EMIT("; Interrupt Vector Table\n");
+  EMIT("    rjmp __init\n");
+  EMIT("    nop\n");
+  for (int i = 1; i < AVR128DB28_NUM_VECTORS; i++) {
+    EMIT(".weak __vector_%d\n", i);
+    EMIT(".set __vector_%d, __bad_interrupt\n", i);
+    EMIT("    rjmp __vector_%d\n", i);
+    EMIT("    nop\n");
+  }
+  EMIT("__bad_interrupt:\n");
+  EMIT("    reti\n\n");
+
+  EMIT("__init:\n");
+  EMIT("    clr r1\n");
+  EMIT("    out 0x3F, r1 ; SREG\n");
   EMIT("; Setup Stack Pointer\n");
   EMIT("    ldi r28, 0xFF\n");
   EMIT("    ldi r29, 0x7F\n");

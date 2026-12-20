@@ -21,7 +21,7 @@ int test_codegen_main_return() {
   test_src = source;
   ASTNode* ast = parse_program(test_getchar);
 
-  char buffer[4096];
+  char buffer[8192];
   out_file = fmemopen(buffer, sizeof(buffer), "w");
   codegen_set_emit_cb(file_emit_cb);
   codegen(ast);
@@ -51,7 +51,7 @@ int test_codegen_struct_access() {
   test_src = source;
   ASTNode* ast = parse_program(test_getchar);
 
-  char buffer[4096];
+  char buffer[8192];
   out_file = fmemopen(buffer, sizeof(buffer), "w");
   codegen_set_emit_cb(file_emit_cb);
   codegen(ast);
@@ -124,7 +124,7 @@ int test_codegen_not() {
   test_src = source;
   ASTNode* ast = parse_program(test_getchar);
 
-  char buffer[4096];
+  char buffer[8192];
   out_file = fmemopen(buffer, sizeof(buffer), "w");
   codegen_set_emit_cb(file_emit_cb);
   codegen(ast);

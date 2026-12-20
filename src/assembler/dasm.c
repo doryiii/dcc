@@ -80,6 +80,9 @@ int dasm_apply_fixups(
       address = f->patch_address + 2;
     } else {
       address = find_symbol(f->name);
+      if (address == 0xFFFFFFFF && strncmp(f->name, "__vector_", 9) == 0) {
+        address = find_symbol("__bad_interrupt");
+      }
     }
 
     if (address != 0xFFFFFFFF) {
