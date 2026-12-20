@@ -71,11 +71,38 @@ void preprocessor_init(int (*getchar_cb)(void)) {
   pending_len = 0;
 }
 
-static void append_to_pending(const char* s) {
-  int len = strlen(s);
-  if (pending_buf && pending_len + len < PENDING_BUF_SIZE) {
-    strcpy(pending_buf + pending_len, s);
+static void append_n_to_pending(const char* s, int len) {
+  if (pending_buf && len > 0 && pending_len + len < PENDING_BUF_SIZE) {
+    memcpy(pending_buf + pending_len, s, len);
     pending_len += len;
+    pending_buf[pending_len] = '\0';
+  }
+}
+
+static void append_to_pending(const char* s) {
+  append_n_to_pending(s, (int)strlen(s));
+}
+
+static void append_expanded(const char* s, int depth) {
+  if (depth > 8) {
+    append_to_pending(s);
+    return;
+  }
+  while (*s) {
+    if (isalpha((unsigned char)*s) || *s == '_') {
+      const char* start = s;
+      while (isalnum((unsigned char)*s) || *s == '_') s++;
+      int len = (int)(s - start);
+      Macro* sub = find_macro(start, len);
+      if (sub && sub->num_args == 0) {
+        append_expanded(sub->value, depth + 1);
+      } else {
+        append_n_to_pending(start, len);
+      }
+    } else {
+      append_n_to_pending(s, 1);
+      s++;
+    }
   }
 }
 
@@ -150,7 +177,7 @@ int preprocessor_getchar(void) {
     Macro* m = find_macro(id, i);
     if (m) {
       if (m->num_args == 0) {
-        append_to_pending(m->value);
+        append_expanded(m->value, 1);
         if (next_c != EOF) {
           char tmp[2] = {(char)next_c, '\0'};
           append_to_pending(tmp);
@@ -191,16 +218,18 @@ int preprocessor_getchar(void) {
               for (int j = 0; j < m->num_args; j++) {
                 if (strlen(m->args[j]) == (size_t)v_word_len &&
                     strncmp(m->args[j], v_word_start, v_word_len) == 0) {
-                  if (j < num_call_args) append_to_pending(call_args[j]);
+                  if (j < num_call_args) append_expanded(call_args[j], 1);
                   replaced = 1;
                   break;
                 }
               }
               if (!replaced) {
-                char tmp = *m_val;
-                *m_val = '\0';
-                append_to_pending(v_word_start);
-                *m_val = tmp;
+                Macro* sub = find_macro(v_word_start, v_word_len);
+                if (sub && sub->num_args == 0) {
+                  append_expanded(sub->value, 1);
+                } else {
+                  append_n_to_pending(v_word_start, v_word_len);
+                }
               }
             } else {
               char tmp[2] = {*m_val++, '\0'};
