@@ -98,6 +98,8 @@ static Token check_keyword_or_id(const char* text, int length) {
     return make_token(TOK_UINT16_T, text, length);
   if (length == 7 && strncmp(text, "__asm__", 7) == 0)
     return make_token(TOK_ASM, text, length);
+  if (length == 8 && strncmp(text, "volatile", 8) == 0)
+    return make_token(TOK_VOLATILE, text, length);
 
   return make_token(TOK_IDENTIFIER, text, length);
 }
@@ -171,22 +173,38 @@ Token lexer_next_token(void) {
   if (c == '\'') {
     char char_val = 0;
     if (peek() == '\\') {
-      advance(); // skip backslash
+      advance();  // skip backslash
       char esc = advance();
       switch (esc) {
-        case 'n': char_val = '\n'; break;
-        case 'r': char_val = '\r'; break;
-        case 't': char_val = '\t'; break;
-        case '0': char_val = '\0'; break;
-        case '\\': char_val = '\\'; break;
-        case '\'': char_val = '\''; break;
-        case '\"': char_val = '\"'; break;
-        default: char_val = esc; break; // handle unknown gracefully
+        case 'n':
+          char_val = '\n';
+          break;
+        case 'r':
+          char_val = '\r';
+          break;
+        case 't':
+          char_val = '\t';
+          break;
+        case '0':
+          char_val = '\0';
+          break;
+        case '\\':
+          char_val = '\\';
+          break;
+        case '\'':
+          char_val = '\'';
+          break;
+        case '\"':
+          char_val = '\"';
+          break;
+        default:
+          char_val = esc;
+          break;  // handle unknown gracefully
       }
     } else {
       char_val = advance();
     }
-    if (peek() == '\'') advance(); // skip closing quote
+    if (peek() == '\'') advance();  // skip closing quote
 
     lexeme_clear();
     lexeme_len = sprintf(lexeme, "%u", (unsigned char)char_val);
@@ -325,6 +343,8 @@ const char* lexer_token_type_name(TokenType type) {
       return "UINT16_T";
     case TOK_ASM:
       return "ASM";
+    case TOK_VOLATILE:
+      return "VOLATILE";
     case TOK_STRING:
       return "STRING";
     case TOK_PLUS:

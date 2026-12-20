@@ -32,6 +32,12 @@ static ASTNode* parse_declaration();
 static TypeInfo* parse_type();
 
 static TypeInfo* parse_type() {
+  bool had_volatile = false;
+  while (check(TOK_VOLATILE)) {
+    had_volatile = true;
+    advance_token();
+  }
+
   TypeInfo* t = NULL;
   if (check(TOK_INT)) {
     t = ast_create_type(TYPE_INT);
@@ -57,12 +63,21 @@ static TypeInfo* parse_type() {
       );
     }
   } else {
+    if (had_volatile) {
+      compiler_error(
+          "Error at line %d: Expected type after 'volatile'\n",
+          current_token.line
+      );
+    }
     return NULL;
   }
+
+  while (check(TOK_VOLATILE)) advance_token();
 
   // Parse pointer stars
   while (check(TOK_STAR)) {
     advance_token();
+    while (check(TOK_VOLATILE)) advance_token();
     TypeInfo* ptr = ast_create_type(TYPE_POINTER);
     ptr->ptr_to = t;
     t = ptr;
@@ -465,63 +480,55 @@ static ASTNode* parse_statement() {
 }
 
 static ASTNode* parse_declaration() {
-  if (check(TOK_STRUCT)) {
-    TypeInfo* t = parse_type();
-    if (check(TOK_LBRACE)) {
-      // Struct declaration
-      ASTNode* node = ast_create_node(AST_STRUCT_DECL, current_token.line);
-      node->as.decl.name = intern_string(t->struct_name);
-      ast_free_type(t);
-      match(TOK_LBRACE);
-      while (!check(TOK_RBRACE) && !check(TOK_EOF)) {
-        TypeInfo* mem_type = parse_type();
-        if (!mem_type) {
-          compiler_error(
-              "Error at line %d: expected type in struct\n", current_token.line
-          );
-        }
-        ASTNode* mem = ast_create_node(AST_VAR_DECL, current_token.line);
-        mem->as.decl.var_type = mem_type;
-        if (check(TOK_IDENTIFIER)) {
-          mem->as.decl.name = intern_string(current_token.text);
-          advance_token();
-        } else {
-          compiler_error(
-              "Error at line %d: expected identifier in struct member\n",
-              current_token.line
-          );
-        }
-
-        if (check(TOK_LBRACKET)) {
-          advance_token();
-          if (check(TOK_NUMBER)) {
-            mem->as.decl.array_size = strtol(current_token.text, NULL, 0);
-            advance_token();
-          }
-          match(TOK_RBRACKET);
-        } else {
-          mem->as.decl.array_size = 1;
-        }
-
-        match(TOK_SEMICOLON);
-        ast_add_child(node, mem);
-      }
-      match(TOK_RBRACE);
-      match(TOK_SEMICOLON);
-      return node;
-    } else {
-      compiler_error(
-          "Error at line %d: Only struct definitions supported right now\n",
-          current_token.line
-      );
-    }
-  }
-
   TypeInfo* type = parse_type();
   if (!type) {
     compiler_error(
         "Error at line %d: Expected declaration\n", current_token.line
     );
+  }
+
+  if (type->base == TYPE_STRUCT && check(TOK_LBRACE)) {
+    // Struct definition
+    ASTNode* node = ast_create_node(AST_STRUCT_DECL, current_token.line);
+    node->as.decl.name = intern_string(type->struct_name);
+    ast_free_type(type);
+    match(TOK_LBRACE);
+    while (!check(TOK_RBRACE) && !check(TOK_EOF)) {
+      TypeInfo* mem_type = parse_type();
+      if (!mem_type) {
+        compiler_error(
+            "Error at line %d: expected type in struct\n", current_token.line
+        );
+      }
+      ASTNode* mem = ast_create_node(AST_VAR_DECL, current_token.line);
+      mem->as.decl.var_type = mem_type;
+      if (check(TOK_IDENTIFIER)) {
+        mem->as.decl.name = intern_string(current_token.text);
+        advance_token();
+      } else {
+        compiler_error(
+            "Error at line %d: expected identifier in struct member\n",
+            current_token.line
+        );
+      }
+
+      if (check(TOK_LBRACKET)) {
+        advance_token();
+        if (check(TOK_NUMBER)) {
+          mem->as.decl.array_size = strtol(current_token.text, NULL, 0);
+          advance_token();
+        }
+        match(TOK_RBRACKET);
+      } else {
+        mem->as.decl.array_size = 1;
+      }
+
+      match(TOK_SEMICOLON);
+      ast_add_child(node, mem);
+    }
+    match(TOK_RBRACE);
+    match(TOK_SEMICOLON);
+    return node;
   }
 
   if (check(TOK_IDENTIFIER)) {

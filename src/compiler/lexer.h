@@ -19,6 +19,7 @@ typedef enum {
   TOK_UINT8_T,
   TOK_UINT16_T,
   TOK_ASM,
+  TOK_VOLATILE,
 
   // Literals
   TOK_IDENTIFIER,

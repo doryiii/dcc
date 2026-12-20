@@ -68,17 +68,16 @@ int test_lexer_char_literal() {
   test_src = source;
   lexer_init(test_getchar);
 
-  TokenType expected[] = {
-      TOK_UINT8_T, TOK_IDENTIFIER, TOK_ASSIGN, TOK_NUMBER, TOK_SEMICOLON,
-      TOK_NUMBER, TOK_EOF
-  };
+  TokenType expected[] = {TOK_UINT8_T,   TOK_IDENTIFIER, TOK_ASSIGN, TOK_NUMBER,
+                          TOK_SEMICOLON, TOK_NUMBER,     TOK_EOF};
 
   for (int i = 0; i < 7; i++) {
     Token t = lexer_next_token();
     if (t.type != expected[i]) {
       fprintf(
-          stderr, "FAIL: test_lexer_char_literal index %d: expected %s, got %s\n",
-          i, lexer_token_type_name(expected[i]), lexer_token_type_name(t.type)
+          stderr,
+          "FAIL: test_lexer_char_literal index %d: expected %s, got %s\n", i,
+          lexer_token_type_name(expected[i]), lexer_token_type_name(t.type)
       );
       lexer_free_token(&t);
       return 1;
@@ -90,20 +89,21 @@ int test_lexer_char_literal() {
 }
 
 int test_lexer_asm() {
-  const char* source = "__asm__(\"nop\" : :);";
+  const char* source = "__asm__(\"nop\" : :); volatile uint8_t x;";
   test_src = source;
   lexer_init(test_getchar);
 
-  TokenType expected[] = {
-      TOK_ASM, TOK_LPAREN, TOK_STRING, TOK_COLON, TOK_COLON, TOK_RPAREN, TOK_SEMICOLON, TOK_EOF
-  };
+  TokenType expected[] = {TOK_ASM,        TOK_LPAREN,    TOK_STRING,
+                          TOK_COLON,      TOK_COLON,     TOK_RPAREN,
+                          TOK_SEMICOLON,  TOK_VOLATILE,  TOK_UINT8_T,
+                          TOK_IDENTIFIER, TOK_SEMICOLON, TOK_EOF};
 
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < 12; i++) {
     Token t = lexer_next_token();
     if (t.type != expected[i]) {
       fprintf(
-          stderr, "FAIL: test_lexer_asm index %d: expected %s, got %s\n",
-          i, lexer_token_type_name(expected[i]), lexer_token_type_name(t.type)
+          stderr, "FAIL: test_lexer_asm index %d: expected %s, got %s\n", i,
+          lexer_token_type_name(expected[i]), lexer_token_type_name(t.type)
       );
       lexer_free_token(&t);
       return 1;
