@@ -3,21 +3,43 @@
 #include <avr/interrupt.h>
 #include <avr/io.h>
 #include <avr/pgmspace.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <util/atomic.h>
+#include <util/delay.h>
 
 #include "gpio.h"
 
+#define ASCII_XON 0x11
+#define ASCII_XOFF 0x13
+#define USART_XOFF_HIGH_WATER (USART_RX_BUFSIZE / 2)
+#define USART_XON_LOW_WATER (USART_RX_BUFSIZE / 8)
+
+_Static_assert(
+    (USART_RX_BUFSIZE & (USART_RX_BUFSIZE - 1)) == 0,
+    "USART_RX_BUFSIZE must be a power of 2"
+);
+_Static_assert(
+    (USART_TX_BUFSIZE & (USART_TX_BUFSIZE - 1)) == 0,
+    "USART_TX_BUFSIZE must be a power of 2"
+);
+
 typedef struct {
   uint8_t* rx_buf;
-  uint8_t rx_bufindex;
-  uint8_t rx_buflen;
+  uint16_t rx_bufindex;
+  uint16_t rx_buflen;
   uint8_t* tx_buf;
   uint8_t tx_bufindex;
   uint8_t tx_buflen;
+  uint8_t flow_pending;
+  uint8_t rx_activity;
+  bool rx_paused_water;
+  bool rx_paused_ext;
+  bool remote_stopped;
+  bool tx_ever_sent;
 } usart_state_t;
 
 static volatile usart_state_t* usart_states[3] = {NULL, NULL, NULL};
@@ -29,6 +51,21 @@ volatile USART_t* dev[3] = {
 };
 
 static uint8_t usart_console;
+
+static inline void update_flow_locked(uint8_t n) {
+  volatile usart_state_t* st = usart_states[n];
+  if (!st) return;
+  bool should_stop = st->rx_paused_water || st->rx_paused_ext;
+  if (should_stop && !st->remote_stopped) {
+    st->remote_stopped = true;
+    st->flow_pending = ASCII_XOFF;
+    dev[n]->CTRLA |= USART_DREIE_bm;
+  } else if (!should_stop && st->remote_stopped) {
+    st->remote_stopped = false;
+    st->flow_pending = ASCII_XON;
+    dev[n]->CTRLA |= USART_DREIE_bm;
+  }
+}
 
 static int usart_putc_f(char c, FILE* stream __attribute__((unused))) {
   if (c == '\n') {
@@ -49,12 +86,11 @@ void usart_console_init(uint8_t n, uint32_t baud) {
 }
 
 void usart_init(uint8_t n, uint32_t baud) {
-  if (n < 3) {
-    if (!usart_states[n]) {
-      usart_states[n] = (usart_state_t*)calloc(1, sizeof(usart_state_t));
-      usart_states[n]->rx_buf = (uint8_t*)malloc(USART_BUFSIZE);
-      usart_states[n]->tx_buf = (uint8_t*)malloc(USART_BUFSIZE);
-    }
+  if (n >= 3) return;
+  if (!usart_states[n]) {
+    usart_states[n] = (usart_state_t*)calloc(1, sizeof(usart_state_t));
+    usart_states[n]->rx_buf = (uint8_t*)malloc(USART_RX_BUFSIZE);
+    usart_states[n]->tx_buf = (uint8_t*)malloc(USART_TX_BUFSIZE);
   }
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
     switch (n) {
@@ -70,14 +106,12 @@ void usart_init(uint8_t n, uint32_t baud) {
         SET_AS_OUTPUT(PORTF, 0);
         SET_AS_INPUT(PORTF, 1);
         break;
-      default:
-        return;
     }
-    dev[n]->BAUD = (64 / 16) * (F_CPU / baud);
+    dev[n]->BAUD = (uint16_t)((4UL * F_CPU + baud / 2) / baud);
     dev[n]->CTRLC = USART_CMODE_ASYNCHRONOUS_gc | USART_PMODE_DISABLED_gc |
                     USART_SBMODE_1BIT_gc | USART_CHSIZE_8BIT_gc;
     dev[n]->CTRLB = USART_RXEN_bm | USART_TXEN_bm | USART_RXMODE_NORMAL_gc;
-    dev[n]->CTRLA = USART_RXCIE_bm;  // interrupts
+    dev[n]->CTRLA = USART_RXCIE_bm;
   }
 }
 
@@ -120,36 +154,80 @@ void usart_deinit(uint8_t n) {
 
 void usart_putc(uint8_t n, char c) {
   if (n >= 3 || !usart_states[n]) return;
-  while (usart_states[n]->tx_buflen >= USART_BUFSIZE);
+  while (usart_states[n]->tx_buflen >= USART_TX_BUFSIZE);
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-    uint8_t i = (usart_states[n]->tx_bufindex + usart_states[n]->tx_buflen++) %
-                USART_BUFSIZE;
-    usart_states[n]->tx_buf[i] = c;
-    dev[n]->STATUS |= USART_TXCIF_bm;
+    volatile usart_state_t* st = usart_states[n];
+    uint8_t i = (st->tx_bufindex + st->tx_buflen++) & (USART_TX_BUFSIZE - 1);
+    st->tx_buf[i] = (uint8_t)c;
     dev[n]->CTRLA |= USART_DREIE_bm;
   }
 }
 
-uint8_t usart_available(uint8_t n) {
-  return (n < 3 && usart_states[n]) ? usart_states[n]->rx_buflen : 0;
+uint16_t usart_available(uint8_t n) {
+  if (n >= 3 || !usart_states[n]) return 0;
+  uint16_t len;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { len = usart_states[n]->rx_buflen; }
+  return len;
 }
 
 void usart_tx_flush(uint8_t n) {
   if (n >= 3 || !usart_states[n]) return;
-  while (usart_states[n]->tx_buflen);
+  while (usart_states[n]->flow_pending || usart_states[n]->tx_buflen);
   while (dev[n]->CTRLA & USART_DREIE_bm);
-  while (!(dev[n]->STATUS & USART_TXCIF_bm));
+  if (usart_states[n]->tx_ever_sent) {
+    while (!(dev[n]->STATUS & USART_TXCIF_bm));
+  }
 }
 
 uint8_t usart_getc(uint8_t n) {
-  if (n >= 3 || !usart_states[n] || usart_states[n]->rx_buflen == 0) return 0;
-  uint8_t c;
+  if (n >= 3 || !usart_states[n]) return 0;
+  uint8_t c = 0;
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-    c = usart_states[n]->rx_buf[usart_states[n]->rx_bufindex++];
-    usart_states[n]->rx_bufindex %= USART_BUFSIZE;
-    usart_states[n]->rx_buflen--;
+    volatile usart_state_t* st = usart_states[n];
+    if (st->rx_buflen > 0) {
+      c = st->rx_buf[st->rx_bufindex];
+      st->rx_bufindex = (st->rx_bufindex + 1) & (USART_RX_BUFSIZE - 1);
+      st->rx_buflen--;
+      if (st->rx_paused_water && st->rx_buflen <= USART_XON_LOW_WATER) {
+        st->rx_paused_water = false;
+        update_flow_locked(n);
+      }
+    }
   }
   return c;
+}
+
+void usart_pause_rx(uint8_t n) {
+  if (n >= 3 || !usart_states[n]) return;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    usart_states[n]->rx_paused_ext = true;
+    update_flow_locked(n);
+  }
+  while (usart_states[n]->flow_pending);
+
+  // Wait for ~10ms of RX line quiet (covers >2 char times at 2400 baud and
+  // 10 USB frames at 115200 baud) so no bytes arrive during an NVM flash stall.
+  uint8_t idle_ms = 0;
+  uint8_t snap = usart_states[n]->rx_activity;
+  while (idle_ms < 10) {
+    if (usart_available(n) >= USART_RX_BUFSIZE - 16) break;
+    _delay_ms(1);
+    uint8_t now = usart_states[n]->rx_activity;
+    if (now != snap) {
+      snap = now;
+      idle_ms = 0;
+    } else {
+      idle_ms++;
+    }
+  }
+}
+
+void usart_resume_rx(uint8_t n) {
+  if (n >= 3 || !usart_states[n]) return;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    usart_states[n]->rx_paused_ext = false;
+    update_flow_locked(n);
+  }
 }
 
 void usart_print(uint8_t n, const char* c) {
@@ -169,30 +247,49 @@ void usart_write_P(uint8_t n, const char* c, uint32_t len) {
   }
 }
 
-// Write 1 byte from buffer if buffer not empty
 static inline void write_ready_isr(uint8_t n) {
-  if (!usart_states[n]) return;
-  if (usart_states[n]->tx_buflen > 0) {
-    dev[n]->TXDATAL = usart_states[n]->tx_buf[usart_states[n]->tx_bufindex++];
-    usart_states[n]->tx_bufindex %= USART_BUFSIZE;
-    usart_states[n]->tx_buflen--;
-    if (usart_states[n]->tx_buflen == 0) {
+  volatile usart_state_t* st = usart_states[n];
+  if (!st) return;
+  if (st->flow_pending) {
+    dev[n]->STATUS = USART_TXCIF_bm;
+    dev[n]->TXDATAL = st->flow_pending;
+    st->flow_pending = 0;
+    st->tx_ever_sent = true;
+    if (st->tx_buflen == 0) {
       dev[n]->CTRLA &= ~USART_DREIE_bm;
     }
+    return;
+  }
+  if (st->tx_buflen > 0) {
+    dev[n]->STATUS = USART_TXCIF_bm;
+    dev[n]->TXDATAL = st->tx_buf[st->tx_bufindex];
+    st->tx_bufindex = (st->tx_bufindex + 1) & (USART_TX_BUFSIZE - 1);
+    st->tx_buflen--;
+    st->tx_ever_sent = true;
+    if (st->tx_buflen == 0 && !st->flow_pending) {
+      dev[n]->CTRLA &= ~USART_DREIE_bm;
+    }
+  } else {
+    dev[n]->CTRLA &= ~USART_DREIE_bm;
   }
 }
 ISR(USART0_DRE_vect, ISR_BLOCK) { write_ready_isr(0); }
 ISR(USART1_DRE_vect, ISR_BLOCK) { write_ready_isr(1); }
 ISR(USART2_DRE_vect, ISR_BLOCK) { write_ready_isr(2); }
 
-// Read 1 byte to buffer whenever a byte arrives. If buffer full, drop byte.
 static inline void read_avail_isr(uint8_t n) {
   uint8_t c = dev[n]->RXDATAL;
-  if (!usart_states[n]) return;
-  if (usart_states[n]->rx_buflen < USART_BUFSIZE) {
-    uint8_t i = (usart_states[n]->rx_bufindex + usart_states[n]->rx_buflen++) %
-                USART_BUFSIZE;
-    usart_states[n]->rx_buf[i] = c;
+  volatile usart_state_t* st = usart_states[n];
+  if (!st) return;
+  st->rx_activity++;
+  if (st->rx_buflen < USART_RX_BUFSIZE) {
+    uint16_t i = (st->rx_bufindex + st->rx_buflen) & (USART_RX_BUFSIZE - 1);
+    st->rx_buf[i] = c;
+    st->rx_buflen++;
+    if (!st->rx_paused_water && st->rx_buflen >= USART_XOFF_HIGH_WATER) {
+      st->rx_paused_water = true;
+      update_flow_locked(n);
+    }
   }
 }
 ISR(USART0_RXC_vect, ISR_BLOCK) { read_avail_isr(0); }
