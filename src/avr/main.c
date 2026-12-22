@@ -20,6 +20,7 @@
 
 #define BOOT_SIZE (0xC0 * 512UL)
 #define APP_START BOOT_SIZE
+#define CONSOLE_BAUD 2400
 
 // FUSES = {
 //     .OSCCFG = CLKSEL_OSCHF_gc,
@@ -67,6 +68,7 @@ static void erase_page(uint32_t address) {
 }
 
 static void write_page(uint32_t address, uint8_t* buf) {
+  usart_pause_rx(2);
   erase_page(address);
   ccp_write_spm((void*)&NVMCTRL.CTRLA, NVMCTRL_CMD_FLWR_gc);
   for (uint16_t i = 0; i < PROGMEM_PAGE_SIZE; i += 2) {
@@ -76,6 +78,7 @@ static void write_page(uint32_t address, uint8_t* buf) {
   }
   wait_nvm();
   ccp_write_spm((void*)&NVMCTRL.CTRLA, NVMCTRL_CMD_NONE_gc);
+  usart_resume_rx(2);
 }
 
 static void read_page(uint32_t address, uint8_t* buf) {
@@ -85,22 +88,30 @@ static void read_page(uint32_t address, uint8_t* buf) {
 }
 
 static bool eof_reached = false;
+static bool prev_was_cr = false;
 
 int console_getchar(void) {
   if (eof_reached) return EOF;
-  while (!usart_available(2));
-  uint8_t c = usart_getc(2);
-  if (c == '\r' || c == '\n') {
-    usart_putc(2, '\r');
-    usart_putc(2, '\n');
-    return '\n';
-  } else if (c == '\0' || c == 0x04) {
-    eof_reached = true;
-    return EOF;
-  } else {
-    usart_putc(2, c);
+  while (1) {
+    while (!usart_available(2));
+    uint8_t c = usart_getc(2);
+    if (c == '\n' && prev_was_cr) {
+      prev_was_cr = false;
+      continue;
+    }
+    prev_was_cr = (c == '\r');
+    if (c == '\r' || c == '\n') {
+      usart_putc(2, '\r');
+      usart_putc(2, '\n');
+      return '\n';
+    } else if (c == '\0' || c == 0x04) {
+      eof_reached = true;
+      return EOF;
+    } else {
+      usart_putc(2, c);
+      return c;
+    }
   }
-  return c;
 }
 
 extern void* __brkval;
@@ -159,7 +170,7 @@ int main(void) {
   ccp_write_io((void*)&CPUINT.CTRLA, CPUINT_IVSEL_bm);
 
   set_clock();
-  usart_console_init(2, 2400);
+  usart_console_init(2, CONSOLE_BAUD);
 
   // Global interrupts enable
   sei();
@@ -171,6 +182,7 @@ int main(void) {
 
   while (1) {
     if (setjmp(err_buf) != 0) {
+      usart_resume_rx(2);
       if (!eof_reached) {
         printf_P(
             PSTR("Compilation failed; discarding input until EOT/NULL...\r\n")
@@ -191,6 +203,7 @@ int main(void) {
     }
 
     eof_reached = false;
+    prev_was_cr = false;
     memset(current_page_buf, 0xFF, PROGMEM_PAGE_SIZE);
     avr_pc = APP_START;
 
