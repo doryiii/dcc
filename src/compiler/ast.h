@@ -56,7 +56,6 @@ typedef struct ASTNode {
       char* name;
       TypeInfo* var_type;
       struct ASTNode* body;  // For AST_FUNC_DECL
-      int array_size;        // For arrays in structs
     } decl;
 
     // For AST_FUNC_CALL
@@ -132,6 +131,5 @@ char* intern_string(const char* str);
 void ast_free_string_pool(void);
 
 // Debug
-void ast_print(ASTNode* node, int indent);
 
 #endif

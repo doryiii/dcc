@@ -471,7 +471,6 @@ static ASTNode* parse_declaration() {
         );
       }
       mem->as.decl.var_type = parse_optional_array_suffix(mem_type);
-      mem->as.decl.array_size = 1;
 
       match(TOK_SEMICOLON);
       ast_add_child(node, mem);

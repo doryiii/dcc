@@ -8,12 +8,15 @@ HEADERS = $(wildcard src/compiler/*.h src/assembler/*.h src/avr/*.h)
 #   0xC0 = 96 KB boot / 32 KB app (APP_START = 0x18000)
 #   0x80 = 64 KB boot / 64 KB app (APP_START = 0x10000)
 BOOTSIZE_FUSE ?= 0xC0
-AVR_CFLAGS = -mmcu=avr128db28 -DAVR_TARGET -DF_CPU=24000000U -DBOOTSIZE_FUSE=$(BOOTSIZE_FUSE) -Wl,--defsym,__flmap=1
+AVR_CFLAGS = -mmcu=avr128db28 -DAVR_TARGET -DF_CPU=24000000U -DBOOTSIZE_FUSE=$(BOOTSIZE_FUSE) -Wl,--defsym,__flmap=1 \
+	-ffunction-sections -fdata-sections -Wl,--gc-sections
 AVRDUDE_FLAGS = -p avr128db28 -c snap_updi -P usb -B 5
 SERIAL_PORT ?= auto
 SERIAL_BAUD ?= 2400
 
 .PHONY: all avr load fuses test_device clean
+# Delete a test binary if running it fails, so the next `make` re-runs it.
+.DELETE_ON_ERROR:
 
 all: dcc dasm avr test_lexer test_parser test_codegen test_preprocessor test_dasm
 
@@ -56,7 +59,7 @@ test_device: dcc dasm dcc.hex
 	python3 tests/device/run.py --port $(SERIAL_PORT) --baud $(SERIAL_BAUD) --bootsize-fuse $(BOOTSIZE_FUSE) --avrdude-flags "$(AVRDUDE_FLAGS)"
 
 dcc.hex: dcc.elf
-	avr-objcopy -j .text -j .data -j .rodata -j .bss -O ihex $^ $@
+	avr-objcopy -j .text -j .data -j .rodata -O ihex $^ $@
 	avr-size $^
 	@test $$(avr-objcopy -I ihex -O binary $@ /dev/stdout | wc -c) -le $$(( $(BOOTSIZE_FUSE) * 512 )) || { echo "Error: bootloader exceeds BOOTSIZE_FUSE ($(BOOTSIZE_FUSE) * 512 B)"; rm -f $@; exit 1; }
 

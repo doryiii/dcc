@@ -121,14 +121,6 @@ static int patch_single_word_fixup(
   } else if (f->type == 3) {  // LDI HI8
     uint8_t k = (address >> 8) & 0xFF;
     op |= ((k & 0xF0) << 4) | (k & 0x0F);
-  } else if (f->type == 4) {  // LDI PM_LO8
-    int32_t rel = (int32_t)(address - (f->patch_address - 4)) / 2;
-    uint8_t k = (uint32_t)rel & 0xFF;
-    op |= ((k & 0xF0) << 4) | (k & 0x0F);
-  } else if (f->type == 5) {  // LDI PM_HI8
-    int32_t rel = (int32_t)(address - (f->patch_address - 6)) / 2;
-    uint8_t k = ((uint32_t)rel >> 8) & 0xFF;
-    op |= ((k & 0xF0) << 4) | (k & 0x0F);
   }
   word_bytes[0] = op & 0xFF;
   word_bytes[1] = (op >> 8) & 0xFF;
@@ -187,8 +179,6 @@ int dasm_apply_fixups(
     uint32_t address;
     if (f->has_resolved) {
       address = f->resolved_target;
-    } else if (strcmp(f->name, ".") == 0) {
-      address = f->patch_address + 2;
     } else {
       address = find_symbol(f->name);
       if (address == 0xFFFFFFFF && strncmp(f->name, "__vector_", 9) == 0) {
@@ -717,33 +707,14 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
               fprintf(stderr, "Assembler error: malformed lo8/hi8 in 'ldi'\n");
               return -1;
             }
-            if (args[3].type == ASM_TOK_IDENTIFIER &&
-                strcmp(args[3].text, "pm") == 0) {
-              if (num_args < 6 || !args[5].text[0]) {
-                fprintf(stderr, "Assembler error: malformed pm() in 'ldi'\n");
-                return -1;
-              }
-              fixup_type = lo ? 4 : 5;
-              const char* target = args[5].text;
-              uint32_t val = find_symbol(target);
-              if (val == 0xFFFFFFFF) {
-                add_fixup(target, dasm_pc, fixup_type);
+            bool ok = false;
+            k = parse_expr(args, &arg_idx, num_args, &ok);
+            if (!ok) {
+              if (args[3].type == ASM_TOK_IDENTIFIER) {
+                add_fixup(args[3].text, dasm_pc, fixup_type);
               } else {
-                int32_t rel = (int32_t)(val - (dasm_pc - (lo ? 4U : 6U))) / 2;
-                k = lo ? (rel & 0xFF) : (((uint32_t)rel >> 8) & 0xFF);
-              }
-            } else {
-              bool ok = false;
-              k = parse_expr(args, &arg_idx, num_args, &ok);
-              if (!ok) {
-                if (args[3].type == ASM_TOK_IDENTIFIER) {
-                  add_fixup(args[3].text, dasm_pc, fixup_type);
-                } else {
-                  fprintf(
-                      stderr, "Assembler error: invalid operand in 'ldi'\n"
-                  );
-                  return -1;
-                }
+                fprintf(stderr, "Assembler error: invalid operand in 'ldi'\n");
+                return -1;
               }
             }
           } else {
