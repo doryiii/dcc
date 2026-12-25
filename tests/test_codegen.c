@@ -462,6 +462,53 @@ int test_codegen_rcall() {
   return 0;
 }
 
+int test_codegen_casts() {
+  const char* source =
+      "int main(void) {\n"
+      "  int x = 0x1234;\n"
+      "  *(uint8_t*)0x0400 = 1;\n"
+      "  int y = (uint8_t)x + 2;\n"
+      "  if ((uint8_t)x == 0x34) { y = y + 1; }\n"
+      "  return y;\n"
+      "}\n";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  // (uint8_t)x must truncate high byte via clr r25 BEFORE adding 2 or comparing
+  const char* required[] = {
+      "    ldd r24, Y+1\n    ldd r25, Y+2\n    clr r25\n    pop r23\n"
+      "    pop r22\n    add r24, r22\n    adc r25, r23\n",
+      "    ldd r24, Y+1\n    ldd r25, Y+2\n    clr r25\n    pop r23\n"
+      "    pop r22\n    cp r24, r22\n    cpc r25, r23\n",
+      "    ldi r24, 0x00\n    ldi r25, 0x04\n    movw r30, r24\n"
+      "    pop r25\n    pop r24\n    st Z, r24\n",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(
+          stderr, "FAIL: test_codegen_casts: missing '%s' in:\n%s\n",
+          required[i], buffer
+      );
+      ast_free_node(ast);
+      return 1;
+    }
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_casts\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -474,5 +521,6 @@ int main() {
   failed += test_codegen_isr();
   failed += test_codegen_globals();
   failed += test_codegen_rcall();
+  failed += test_codegen_casts();
   return failed > 0 ? 1 : 0;
 }

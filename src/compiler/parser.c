@@ -98,18 +98,8 @@ static ASTNode* parse_primary() {
     advance_token();
   } else if (check(TOK_LPAREN)) {
     advance_token();
-
-    // Is it a cast? (type)
-    TypeInfo* cast_type = parse_type();
-    if (cast_type) {
-      match(TOK_RPAREN);
-      node = ast_create_node(AST_CAST, current_token.line);
-      node->as.single_expr.var_type = cast_type;
-      node->as.single_expr.expr = parse_expr();
-    } else {
-      node = parse_expr();
-      match(TOK_RPAREN);
-    }
+    node = parse_expr();
+    match(TOK_RPAREN);
   } else {
     compiler_error(
         "Error at line %d: Expected primary expression\n", current_token.line
@@ -118,8 +108,7 @@ static ASTNode* parse_primary() {
   return node;
 }
 
-static ASTNode* parse_postfix() {
-  ASTNode* node = parse_primary();
+static ASTNode* parse_postfix_tail(ASTNode* node) {
   while (true) {
     if (check(TOK_DOT)) {
       advance_token();
@@ -172,8 +161,27 @@ static ASTNode* parse_postfix() {
   return node;
 }
 
+static ASTNode* parse_postfix() {
+  return parse_postfix_tail(parse_primary());
+}
+
 static ASTNode* parse_unary() {
   compiler_check_stack();
+  if (check(TOK_LPAREN)) {
+    int line = current_token.line;
+    advance_token();
+    TypeInfo* cast_type = parse_type();
+    if (cast_type) {
+      match(TOK_RPAREN);
+      ASTNode* node = ast_create_node(AST_CAST, line);
+      node->as.single_expr.var_type = cast_type;
+      node->as.single_expr.expr = parse_unary();
+      return node;
+    }
+    ASTNode* node = parse_expr();
+    match(TOK_RPAREN);
+    return parse_postfix_tail(node);
+  }
   if (check(TOK_STAR) || check(TOK_AMP) || check(TOK_INC) || check(TOK_DEC) ||
       check(TOK_MINUS) || check(TOK_NOT)) {
     ASTNode* node = ast_create_node(AST_UNARY_OP, current_token.line);

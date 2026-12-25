@@ -799,7 +799,13 @@ static void visit_unary_op(ASTNode* node) {
   }
 }
 
-static void visit_cast(ASTNode* node) { visit(node->as.single_expr.expr); }
+static void visit_cast(ASTNode* node) {
+  visit(node->as.single_expr.expr);
+  TypeInfo* ct = node->as.single_expr.var_type;
+  if (ct && ct->base == TYPE_UINT8) {
+    EMIT("    clr r25\n");
+  }
+}
 
 static void visit_if(ASTNode* node) {
   int l_end = next_label();
