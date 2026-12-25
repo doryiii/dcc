@@ -40,6 +40,7 @@ typedef struct {
   bool rx_paused_ext;
   bool remote_stopped;
   bool tx_ever_sent;
+  uint8_t char_ms;  // Duration of one 10-bit frame, rounded up
 } usart_state_t;
 
 static volatile usart_state_t* usart_states[3] = {NULL, NULL, NULL};
@@ -104,6 +105,7 @@ void usart_init(uint8_t n, uint32_t baud) {
     st->tx_buf = tx;
     usart_states[n] = st;
   }
+  usart_states[n]->char_ms = (uint8_t)(10000UL / baud + 1);
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
     switch (n) {
       case 0:
@@ -184,11 +186,17 @@ uint16_t usart_available(uint8_t n) {
 
 void usart_tx_flush(uint8_t n) {
   if (n >= 3 || !usart_states[n]) return;
-  while (usart_states[n]->flow_pending || usart_states[n]->tx_buflen);
-  while (dev[n]->CTRLA & USART_DREIE_bm);
-  if (usart_states[n]->tx_ever_sent) {
-    while (!(dev[n]->STATUS & USART_TXCIF_bm));
-  }
+  volatile usart_state_t* st = usart_states[n];
+  // Check everything atomically: the RXC ISR can queue an XOFF/XON (setting
+  // DREIE) between separate checks, after the previous byte set TXCIF.
+  bool done;
+  do {
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+      done = !st->flow_pending && !st->tx_buflen &&
+             !(dev[n]->CTRLA & USART_DREIE_bm) &&
+             (!st->tx_ever_sent || (dev[n]->STATUS & USART_TXCIF_bm));
+    }
+  } while (!done);
 }
 
 uint8_t usart_getc(uint8_t n) {
@@ -216,6 +224,9 @@ void usart_pause_rx(uint8_t n) {
     update_flow_locked(n);
   }
   while (usart_states[n]->flow_pending);
+  // XOFF is now in TXDATA, possibly behind a byte still in the shift
+  // register: give it two frame times to actually reach the sender.
+  for (uint8_t i = 0; i < 2 * usart_states[n]->char_ms; i++) _delay_ms(1);
 
   // Wait for ~10ms of RX line quiet (covers >2 char times at 2400 baud and
   // 10 USB frames at 115200 baud) so no bytes arrive during an NVM flash stall.
@@ -262,9 +273,12 @@ void usart_write_P(uint8_t n, const char* c, uint32_t len) {
 static inline void write_ready_isr(uint8_t n) {
   volatile usart_state_t* st = usart_states[n];
   if (!st) return;
+  // Write TXDATAL before clearing TXCIF: clearing first races with the
+  // previous frame completing (setting TXCIF while TXDATA is still empty),
+  // which would let usart_tx_flush() return while this byte is in flight.
   if (st->flow_pending) {
-    dev[n]->STATUS = USART_TXCIF_bm;
     dev[n]->TXDATAL = st->flow_pending;
+    dev[n]->STATUS = USART_TXCIF_bm;
     st->flow_pending = 0;
     st->tx_ever_sent = true;
     if (st->tx_buflen == 0) {
@@ -273,8 +287,8 @@ static inline void write_ready_isr(uint8_t n) {
     return;
   }
   if (st->tx_buflen > 0) {
-    dev[n]->STATUS = USART_TXCIF_bm;
     dev[n]->TXDATAL = st->tx_buf[st->tx_bufindex];
+    dev[n]->STATUS = USART_TXCIF_bm;
     st->tx_bufindex = (st->tx_bufindex + 1) & (USART_TX_BUFSIZE - 1);
     st->tx_buflen--;
     st->tx_ever_sent = true;
