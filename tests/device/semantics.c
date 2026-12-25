@@ -246,6 +246,25 @@ void test_unsigned_shift(void) {
   );
 }
 
+int* nums_at(uint8_t i);
+uint16_t big_u16(void);
+
+void test_call_types(void) {
+  int* p = &g_nums[1] + 2;
+  *nums_at(2) = 0x1234;
+  check(
+      'v',
+      g_nums[2] == 0x1234 && nums_at(0)[3] == 400 && *p == 400 &&
+          &g_nums[3] - &g_nums[0] == 3 && big_u16() > 1000,
+      g_nums[2]
+  );
+  g_nums[2] = 0;
+}
+
+int* nums_at(uint8_t i) { return &g_nums[i]; }
+
+uint16_t big_u16(void) { return 40000; }
+
 int main(void) {
   uinit();
   uputc('\r');
@@ -258,6 +277,7 @@ int main(void) {
   test_arrays();
   test_block_scopes();
   test_unsigned_shift();
+  test_call_types();
   uputc(']');
   if (fails == 0) {
     uputc('O');

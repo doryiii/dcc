@@ -40,11 +40,22 @@ typedef struct GlobalInit {
   struct GlobalInit* next;
 } GlobalInit;
 
+// Function signature seen via a prototype or definition, so calls know the
+// return type (pointer scaling, load width, signedness) and argument count.
+typedef struct FuncSig {
+  char* name;
+  TypeInfo* ret_type;
+  int num_params;
+  bool defined;
+  struct FuncSig* next;
+} FuncSig;
+
 typedef struct {
   Symbol* symbols;
   Symbol* globals;
   GlobalInit* global_inits;
   StructDef* structs;
+  FuncSig* funcs;
   int stack_offset;
   int scope_depth;
   uint16_t next_global_addr;
@@ -181,6 +192,15 @@ static Symbol* find_global(char* name) {
 }
 
 static void clear_globals() {
+  FuncSig* f = state.funcs;
+  while (f) {
+    FuncSig* next = f->next;
+    ast_free_type(f->ret_type);
+    free(f);
+    f = next;
+  }
+  state.funcs = NULL;
+
   Symbol* g = state.globals;
   while (g) {
     Symbol* next = g->next;
@@ -347,8 +367,67 @@ static int parse_isr_vector(ASTNode* node) {
   return (int)vec;
 }
 
+static FuncSig* find_func(const char* name) {
+  for (FuncSig* f = state.funcs; f != NULL; f = f->next) {
+    if (strcmp(f->name, name) == 0) return f;
+  }
+  return NULL;
+}
+
+// Records a prototype or definition. Returns false for a bare prototype.
+static bool declare_func(ASTNode* node) {
+  int num_params = 0;
+  for (ASTNode* p = node->first_child; p != NULL; p = p->next_sibling) {
+    if (node->as.decl.body && !p->as.decl.name) {
+      compiler_error(
+          "Codegen error at line %d: parameter name omitted in definition of "
+          "%s\n",
+          p->line, node->as.decl.name
+      );
+    }
+    num_params++;
+  }
+  FuncSig* f = find_func(node->as.decl.name);
+  if (f) {
+    if (f->num_params != num_params) {
+      compiler_error(
+          "Codegen error at line %d: conflicting parameter count for %s\n",
+          node->line, node->as.decl.name
+      );
+    }
+    if (f->defined && node->as.decl.body) {
+      compiler_error(
+          "Codegen error at line %d: redefinition of function %s\n",
+          node->line, node->as.decl.name
+      );
+    }
+  } else {
+    f = (FuncSig*)malloc(sizeof(FuncSig));
+    if (!f) compiler_error("Error: Out of memory\n");
+    f->name = intern_string(node->as.decl.name);
+    f->ret_type = NULL;
+    f->num_params = num_params;
+    f->defined = false;
+    f->next = state.funcs;
+    state.funcs = f;
+    f->ret_type = ast_clone_type(node->as.decl.var_type);
+  }
+  if (!node->as.decl.body) return false;
+  f->defined = true;
+  return true;
+}
+
 // noinline: keeps end_label[] out of the recursive visit() stack frame.
 __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
+  if (node->as.decl.var_type && node->as.decl.var_type->base == TYPE_STRUCT) {
+    compiler_error(
+        "Codegen error at line %d: functions cannot return a struct by "
+        "value\n",
+        node->line
+    );
+  }
+  if (!declare_func(node)) return;
+
   clear_symbols();
   int isr_vec = parse_isr_vector(node);
   bool is_isr = (isr_vec > 0);
@@ -360,14 +439,6 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
       );
     }
     state.defined_vectors |= (1ULL << isr_vec);
-  }
-
-  if (node->as.decl.var_type && node->as.decl.var_type->base == TYPE_STRUCT) {
-    compiler_error(
-        "Codegen error at line %d: functions cannot return a struct by "
-        "value\n",
-        node->line
-    );
   }
 
   int cur_stack = 0;
@@ -781,6 +852,10 @@ static TypeInfo* get_expr_type(ASTNode* node) {
     }
     case AST_CAST:
       return node->as.single_expr.var_type;
+    case AST_FUNC_CALL: {
+      FuncSig* f = find_func(node->as.call.name);
+      return f ? f->ret_type : NULL;
+    }
     case AST_MEMBER_ACCESS: {
       TypeInfo* t = get_expr_type(node->as.member.expr);
       if (t) {
@@ -804,6 +879,19 @@ static TypeInfo* get_expr_type(ASTNode* node) {
       if (node->as.single_expr.op == TOK_INC ||
           node->as.single_expr.op == TOK_DEC) {
         return get_expr_type(node->as.single_expr.expr);
+      }
+      if (node->as.single_expr.op == TOK_AMP) {
+        // Lazily cache `pointer to <operand type>` on the node; ast_free_node()
+        // frees single_expr.var_type.
+        if (!node->as.single_expr.var_type) {
+          TypeInfo* inner = get_expr_type(node->as.single_expr.expr);
+          if (inner) {
+            TypeInfo* p = ast_create_type(TYPE_POINTER);
+            p->ptr_to = ast_clone_type(inner);
+            node->as.single_expr.var_type = p;
+          }
+        }
+        return node->as.single_expr.var_type;
       }
       break;
     case AST_BINARY_OP: {
@@ -964,7 +1052,9 @@ static void visit_unary_op(ASTNode* node) {
   if (node->as.single_expr.op == TOK_STAR) {
     visit(node->as.single_expr.expr);  // address in r24:r25
     EMIT("    movw r30, r24\n");
-    int size = scalar_size(get_expr_type(node), node->line);
+    TypeInfo* t = get_expr_type(node);
+    if (t && t->base == TYPE_ARRAY) return;  // *&arr decays to &arr[0]
+    int size = scalar_size(t, node->line);
     if (size == 1) {
       EMIT("    ld r24, Z\n");
       EMIT("    clr r25\n");
@@ -1361,8 +1451,17 @@ static void visit_asm(ASTNode* node) {
 }
 
 static void visit_func_call(ASTNode* node) {
+  FuncSig* sig = find_func(node->as.call.name);
   ASTNode* arg = node->first_child;
   int num_args = 0;
+  for (ASTNode* a = arg; a != NULL; a = a->next_sibling) num_args++;
+  if (sig && sig->num_params != num_args) {
+    compiler_error(
+        "Codegen error at line %d: %s expects %d argument(s), got %d\n",
+        node->line, node->as.call.name, sig->num_params, num_args
+    );
+  }
+  num_args = 0;
   while (arg) {
     visit(arg);
     EMIT("    push r24\n");
@@ -1489,8 +1588,7 @@ void codegen_cleanup(void) {
 }
 
 void codegen_prologue(void) {
-  clear_symbols();
-  clear_globals();
+  codegen_cleanup();
   state.label_count = 0;
   state.next_global_addr = AVR128DB28_SRAM_START;
   state.current_func_end_label = NULL;

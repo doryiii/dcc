@@ -912,6 +912,50 @@ int test_codegen_lvalue_validation() {
   return 0;
 }
 
+int test_codegen_call_and_addr_types() {
+  // Pointer-returning calls load/store full 2-byte ints.
+  EXPECT_ASM(
+      "call_types",
+      "int g;\n"
+      "int* get_ptr(void) { return &g; }\n"
+      "int main(void) { *get_ptr() = 0x1234; return *get_ptr(); }\n",
+      "    call get_ptr\n    movw r30, r24\n    pop r25\n    pop r24\n"
+      "    st Z, r24\n    std Z+1, r25\n",
+      "    call get_ptr\n    movw r30, r24\n    ld r24, Z\n    ldd r25, Z+1\n"
+  );
+  // get()[3] scales the index by sizeof(int); uint16_t returns compare
+  // unsigned; a prototype makes later-defined functions typed too.
+  EXPECT_ASM(
+      "call_types",
+      "int* fwd(int);\n"
+      "uint16_t get_u16(void) { return 40000; }\n"
+      "int main(void) { return fwd(0)[3] + (get_u16() > 1000); }\n"
+      "int arr[4];\n"
+      "int* fwd(int unused) { return arr; }\n",
+      "    lsl r22\n    rol r23\n", "brlo"
+  );
+  // &arr[1] + 1 scales, &arr[3] - &arr[0] divides by the element size.
+  EXPECT_ASM(
+      "addr_types",
+      "int arr[4];\n"
+      "int main(void) { int* p = &arr[1] + 1; return &arr[3] - &arr[0]; }\n",
+      "    lsl r22\n    rol r23\n", "    asr r25\n    ror r24\n"
+  );
+  EXPECT_ERROR(
+      "call_arg_count",
+      "int f(int a) { return a; }\nint main(void) { return f(1, 2); }\n"
+  );
+  EXPECT_ERROR(
+      "func_redefinition",
+      "int f(void) { return 1; }\nint f(void) { return 2; }\n"
+  );
+  EXPECT_ERROR(
+      "proto_mismatch", "int f(int a);\nint f(int a, int b) { return a; }\n"
+  );
+  printf("PASS: test_codegen_call_and_addr_types\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -932,5 +976,6 @@ int main() {
   failed += test_codegen_block_scoping();
   failed += test_codegen_unsigned_rshift();
   failed += test_codegen_lvalue_validation();
+  failed += test_codegen_call_and_addr_types();
   return failed > 0 ? 1 : 0;
 }

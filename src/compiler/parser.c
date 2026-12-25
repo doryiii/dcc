@@ -512,7 +512,8 @@ static ASTNode* parse_declaration() {
         if (check(TOK_IDENTIFIER)) {
           pdecl->as.decl.name = intern_string(current_token.text);
           advance_token();
-        } else {
+        } else if (!check(TOK_COMMA) && !check(TOK_RPAREN) &&
+                   !check(TOK_LBRACKET)) {
           compiler_error(
               "Error at line %d: expected parameter name\n", current_token.line
           );
@@ -534,6 +535,10 @@ static ASTNode* parse_declaration() {
         }
       }
       match(TOK_RPAREN);
+      if (check(TOK_SEMICOLON)) {  // Prototype: body stays NULL
+        advance_token();
+        return node;
+      }
       node->as.decl.body = parse_block();
       return node;
     } else {
