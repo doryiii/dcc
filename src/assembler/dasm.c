@@ -90,7 +90,7 @@ static uint32_t find_symbol(const char* name);
 static int patch_single_word_fixup(
     const Fixup* f, uint32_t address, uint8_t* word_bytes
 ) {
-  uint16_t op = word_bytes[0] | (word_bytes[1] << 8);
+  uint16_t op = word_bytes[0] | ((uint16_t)word_bytes[1] << 8);
   int status = 0;
   if (f->type == 0) {  // RJMP/RCALL (12-bit relative)
     int32_t diff = (int32_t)(address - (f->patch_address + 2));
@@ -145,7 +145,7 @@ static void resolve_local_label_fixups(const char* name, uint32_t address) {
     Fixup* f = *curr;
     if (!f->has_resolved && strcmp(f->name, name) == 0) {
       if (active_page_buf != NULL && f->type != 6 &&
-          (f->patch_address & ~511U) == active_page_offset) {
+          (f->patch_address & ~(uint32_t)511) == active_page_offset) {
         uint32_t off = f->patch_address - active_page_offset;
         if (patch_single_word_fixup(f, address, &active_page_buf[off]) < 0) {
           dasm_local_err = true;
@@ -198,7 +198,7 @@ int dasm_apply_fixups(
 
 #define SELECT_PAGE(addr)                       \
   do {                                          \
-    uint32_t _p = (addr) & ~511U;               \
+    uint32_t _p = (addr) & ~(uint32_t)511;               \
     if (_p != current_page) {                   \
       if (page_dirty && write_page) {           \
         write_page(current_page, page_buf);     \
@@ -225,7 +225,7 @@ int dasm_apply_fixups(
         uint32_t k = abs_byte >> 1;
         SELECT_PAGE(f->patch_address);
         uint32_t off0 = f->patch_address - current_page;
-        uint16_t w0 = page_buf[off0] | (page_buf[off0 + 1] << 8);
+        uint16_t w0 = page_buf[off0] | ((uint16_t)page_buf[off0 + 1] << 8);
         w0 |= (uint16_t)((((k >> 17) & 0x1FU) << 4) | ((k >> 16) & 0x01U));
         page_buf[off0] = w0 & 0xFF;
         page_buf[off0 + 1] = (w0 >> 8) & 0xFF;
@@ -368,10 +368,8 @@ static int get_reg(const char* text) {
   if (strcmp(text, "X") == 0) return 26;
   if (strcmp(text, "Y") == 0) return 28;
   if (strcmp(text, "Z") == 0) return 30;
-  if (strcmp(text, "SPL") == 0) return 0x3D;
-  if (strcmp(text, "SPH") == 0) return 0x3E;
   uint32_t sym = find_symbol(text);
-  if (sym != 0xFFFFFFFF) return (int)sym;
+  if (sym <= 31) return (int)sym;
   return -1;
 }
 
@@ -446,7 +444,7 @@ void dasm_init(void) {
 void dasm_set_base(uint32_t base_byte_addr) { dasm_base = base_byte_addr; }
 
 void dasm_set_active_page(uint32_t page_byte_offset, uint8_t* page_buf) {
-  active_page_offset = page_byte_offset & ~511U;
+  active_page_offset = page_byte_offset & ~(uint32_t)511;
   active_page_buf = page_buf;
 }
 
@@ -507,7 +505,7 @@ static bool parse_rel_dot(
     AsmToken* args, int num_args, int32_t* out_k, const char* mnemonic
 ) {
   if (num_args < 1 || strcmp(args[0].text, ".") != 0) return false;
-  int byte_off = 0;
+  int32_t byte_off = 0;
   if (num_args >= 3 &&
       (args[1].type == ASM_TOK_PLUS || args[1].type == ASM_TOK_MINUS) &&
       args[2].type == ASM_TOK_NUMBER) {
@@ -521,7 +519,7 @@ static bool parse_rel_dot(
   }
   if (byte_off % 2 != 0) {
     fprintf(
-        stderr, "Assembler error: odd byte offset %d in '%s'\n", byte_off,
+        stderr, "Assembler error: odd byte offset %ld in '%s'\n", (long)byte_off,
         mnemonic
     );
     *out_k = INT32_MAX;
@@ -709,7 +707,7 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
           return -1;
         }
         int arg_idx = 1;
-        int k = 0;
+        int32_t k = 0;
         if (args[1].type == ASM_TOK_IDENTIFIER) {
           if (strcmp(args[1].text, "lo8") == 0 ||
               strcmp(args[1].text, "hi8") == 0) {
@@ -759,7 +757,7 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
         } else {
           bool ok = false;
           k = parse_expr(args, &arg_idx, num_args, &ok);
-          if (!ok) {
+          if (!ok || k < -128 || k > 255) {
             fprintf(stderr, "Assembler error: invalid immediate for 'ldi'\n");
             return -1;
           }
@@ -782,8 +780,8 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
         }
         int arg_idx = 1;
         bool ok = false;
-        int k = parse_expr(args, &arg_idx, num_args, &ok);
-        if (!ok) {
+        int32_t k = parse_expr(args, &arg_idx, num_args, &ok);
+        if (!ok || k < -128 || k > 255) {
           fprintf(
               stderr, "Assembler error: invalid immediate for '%s'\n", mnemonic
           );
@@ -924,7 +922,7 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
       } else if (strcmp(mnemonic, "out") == 0) {
         int arg_idx = 0;
         bool ok = false;
-        int A = parse_expr(args, &arg_idx, num_args, &ok);
+        int32_t A = parse_expr(args, &arg_idx, num_args, &ok);
         int r = (arg_idx < num_args) ? get_reg(args[arg_idx].text) : -1;
         if (!ok || A < 0 || A > 63 || r < 0 || r > 31) {
           fprintf(stderr, "Assembler error: invalid operands for 'out'\n");
@@ -936,7 +934,7 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
         int r = (num_args >= 2) ? get_reg(args[0].text) : -1;
         int arg_idx = 1;
         bool ok = false;
-        int A = parse_expr(args, &arg_idx, num_args, &ok);
+        int32_t A = parse_expr(args, &arg_idx, num_args, &ok);
         if (!ok || A < 0 || A > 63 || r < 0 || r > 31) {
           fprintf(stderr, "Assembler error: invalid operands for 'in'\n");
           return -1;
@@ -946,8 +944,8 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
       } else if (strcmp(mnemonic, "sbi") == 0 || strcmp(mnemonic, "cbi") == 0) {
         int arg_idx = 0;
         bool ok_a = false, ok_b = false;
-        int A = parse_expr(args, &arg_idx, num_args, &ok_a);
-        int b = parse_expr(args, &arg_idx, num_args, &ok_b);
+        int32_t A = parse_expr(args, &arg_idx, num_args, &ok_a);
+        int32_t b = parse_expr(args, &arg_idx, num_args, &ok_b);
         if (!ok_a || !ok_b || A < 0 || A > 31 || b < 0 || b > 7) {
           fprintf(
               stderr, "Assembler error: invalid operands for '%s'\n", mnemonic
@@ -983,7 +981,7 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
         }
         bool is_y = (strcmp(args[0].text, "Y") == 0);
         bool is_z = (strcmp(args[0].text, "Z") == 0);
-        int q = 0;
+        int32_t q = 0;
         if (num_args == 4 && args[1].type == ASM_TOK_PLUS &&
             args[2].type == ASM_TOK_NUMBER) {
           q = args[2].value;
@@ -1008,7 +1006,7 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
         int d = get_reg(args[0].text);
         bool is_y = (strcmp(args[1].text, "Y") == 0);
         bool is_z = (strcmp(args[1].text, "Z") == 0);
-        int q = 0;
+        int32_t q = 0;
         if (num_args == 4 && args[2].type == ASM_TOK_PLUS &&
             args[3].type == ASM_TOK_NUMBER) {
           q = args[3].value;
@@ -1056,7 +1054,7 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
         int r = (num_args == 2) ? get_reg(args[0].text) : -1;
         int arg_idx = 1;
         bool ok = false;
-        int k = parse_expr(args, &arg_idx, num_args, &ok);
+        int32_t k = parse_expr(args, &arg_idx, num_args, &ok);
         if ((r != 24 && r != 26 && r != 28 && r != 30) || !ok || k < 0 ||
             k > 63) {
           fprintf(

@@ -123,8 +123,10 @@ void preprocessor_init(int (*getchar_cb)(void)) {
 static void append_n_to_pending(const char* s, int len) {
   if (!pending_buf || len <= 0) return;
   if (pending_len + len + 1 > pending_cap) {
+    int need = pending_len + len + 1;
     int new_cap = pending_cap ? pending_cap : INITIAL_PENDING_CAP;
-    while (pending_len + len + 1 > new_cap) new_cap *= 2;
+    // Doubling past 16384 would overflow a 16-bit AVR int (and loop forever).
+    while (new_cap < need) new_cap = (new_cap > 16384) ? need : new_cap * 2;
     char* grown = (char*)realloc(pending_buf, new_cap);
     if (!grown) return;
     pending_buf = grown;

@@ -103,15 +103,14 @@ static void visit_struct_decl(ASTNode* node) {
     m->type = ast_clone_type(mem_node->as.decl.var_type);
 
     int member_size = get_type_size(m->type, mem_node->line);
-    offset += member_size * (mem_node->as.decl.array_size > 0
-                                 ? mem_node->as.decl.array_size
-                                 : 1);
-    if (offset > 16384) {
+    // Compare before adding: 16384 + 16384 overflows a 16-bit AVR int.
+    if (member_size > 16384 - offset) {
       compiler_error(
           "Codegen error at line %d: struct '%s' too large\n", node->line,
           sd->name
       );
     }
+    offset += member_size;
     m->next = sd->members;
     sd->members = m;
 
@@ -228,8 +227,14 @@ static int get_type_size(TypeInfo* t, uint16_t line) {
     case TYPE_UINT16:
     case TYPE_POINTER:
       return 2;
-    case TYPE_ARRAY:
-      return get_type_size(t->ptr_to, line) * t->array_len;
+    case TYPE_ARRAY: {
+      // 32-bit product: elem_size * array_len can overflow a 16-bit AVR int.
+      int32_t size = (int32_t)get_type_size(t->ptr_to, line) * t->array_len;
+      if (size > 16384) {
+        compiler_error("Codegen error at line %d: array too large\n", line);
+      }
+      return (int)size;
+    }
     case TYPE_STRUCT: {
       StructDef* sd = find_struct(t->struct_name);
       if (!sd) {
@@ -307,10 +312,17 @@ static void visit_program(ASTNode* node) {
 static void compute_stack_peak(ASTNode* node, int* cur, int* peak) {
   if (!node) return;
   switch (node->type) {
-    case AST_VAR_DECL:
-      *cur += get_type_size(node->as.decl.var_type, node->line);
+    case AST_VAR_DECL: {
+      int size = get_type_size(node->as.decl.var_type, node->line);
+      if (size > 16384 - *cur) {
+        compiler_error(
+            "Codegen error at line %d: stack frame exceeds SRAM\n", node->line
+        );
+      }
+      *cur += size;
       if (*cur > *peak) *peak = *cur;
       break;
+    }
     case AST_BLOCK: {
       int saved = *cur;
       for (ASTNode* c = node->first_child; c != NULL; c = c->next_sibling) {

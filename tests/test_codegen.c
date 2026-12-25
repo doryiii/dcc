@@ -956,6 +956,23 @@ int test_codegen_call_and_addr_types() {
   return 0;
 }
 
+int test_codegen_size_limits() {
+  // Sizes that would wrap a 16-bit AVR int must be rejected, not truncated.
+  EXPECT_ERROR("size_limits", "uint8_t a[16385];\n");
+  EXPECT_ERROR("size_limits", "uint8_t a[65537];\n");
+  EXPECT_ERROR("size_limits", "int a[10000];\n");
+  EXPECT_ERROR(
+      "size_limits", "struct S { uint8_t a[16384]; uint8_t b; };\nstruct S s;\n"
+  );
+  EXPECT_ERROR(
+      "size_limits",
+      "int main(void) { uint8_t a[16000]; uint8_t b[1000]; return 0; }\n"
+  );
+  EXPECT_ASM("size_limits", "uint8_t a[8000];\nuint8_t b;\n", "b = 0x5F40\n");
+  printf("PASS: test_codegen_size_limits\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -977,5 +994,6 @@ int main() {
   failed += test_codegen_unsigned_rshift();
   failed += test_codegen_lvalue_validation();
   failed += test_codegen_call_and_addr_types();
+  failed += test_codegen_size_limits();
   return failed > 0 ? 1 : 0;
 }

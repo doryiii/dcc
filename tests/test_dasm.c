@@ -201,6 +201,18 @@ int test_dasm_errors() {
     fprintf(stderr, "FAIL: expected error on adiw > 63\n");
     return 1;
   }
+  const char* bad_imm[] = {"ldi r24, 256", "ldi r24, -129", "subi r24, 0x1FF",
+                           "std Y+65536, r24", "out 65536, r24"};
+  for (size_t i = 0; i < sizeof(bad_imm) / sizeof(*bad_imm); i++) {
+    if (dasm_emit(bad_imm[i], &inst) >= 0) {
+      fprintf(stderr, "FAIL: expected range error on '%s'\n", bad_imm[i]);
+      return 1;
+    }
+  }
+  if (dasm_emit("ldi r24, -1", &inst) != 2 || inst != 0xEF8F) {
+    fprintf(stderr, "FAIL: ldi r24, -1 should encode as 0xEF8F\n");
+    return 1;
+  }
 
   uint8_t buf[512] = {0};
   host_buffer = buf;

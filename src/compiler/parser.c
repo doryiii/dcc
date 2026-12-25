@@ -281,10 +281,13 @@ static TypeInfo* parse_optional_array_suffix(TypeInfo* elem_type) {
         "Error at line %d: array element cannot have type void\n", line
     );
   }
-  if (!check(TOK_NUMBER) || current_token.int_val <= 0) {
-    compiler_error("Error at line %d: expected positive array size\n", line);
+  if (!check(TOK_NUMBER) || current_token.int_val <= 0 ||
+      current_token.int_val > 16384) {
+    compiler_error(
+        "Error at line %d: array size must be 1..16384\n", line
+    );
   }
-  int len = current_token.int_val;
+  int len = (int)current_token.int_val;
   advance_token();
   match(TOK_RBRACKET);
   TypeInfo* arr = ast_create_type(TYPE_ARRAY);
