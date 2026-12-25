@@ -76,17 +76,33 @@ static void erase_page(uint32_t address) {
 }
 
 static void write_page(uint32_t address, uint8_t* buf) {
+  if (address < APP_START || address + PROGMEM_PAGE_SIZE > PROGMEM_SIZE) {
+    compiler_error(
+        "Error: flash page 0x%05lX outside app section\n",
+        (unsigned long)address
+    );
+  }
   usart_pause_rx(2);
   erase_page(address);
   ccp_write_spm((void*)&NVMCTRL.CTRLA, NVMCTRL_CMD_FLWR_gc);
   for (uint16_t i = 0; i < PROGMEM_PAGE_SIZE; i += 2) {
-    uint16_t data = buf[i] | (buf[i + 1] << 8);
+    uint16_t data = buf[i] | ((uint16_t)buf[i + 1] << 8);
     wait_nvm();
     pgm_word_write(address + i, data);
   }
   wait_nvm();
   ccp_write_spm((void*)&NVMCTRL.CTRLA, NVMCTRL_CMD_NONE_gc);
   usart_resume_rx(2);
+  // Read back instead of trusting NVMCTRL.STATUS: catches write-protected
+  // sections (e.g. BOOTSIZE fuse mismatch) and any failed erase/write.
+  for (uint16_t i = 0; i < PROGMEM_PAGE_SIZE; i++) {
+    if (pgm_read_byte_far(address + i) != buf[i]) {
+      compiler_error(
+          "Error: flash verify failed at 0x%05lX (NVM status 0x%02X)\n",
+          (unsigned long)(address + i), NVMCTRL.STATUS
+      );
+    }
+  }
 }
 
 static void read_page(uint32_t address, uint8_t* buf) {
@@ -184,6 +200,12 @@ static void avr_emit_cb(const char* line) {
     compiler_error("Assembly failed\n");
   }
   if (len > 0) {
+    if (avr_pc + (uint32_t)len > PROGMEM_SIZE) {
+      compiler_error(
+          "Error: program exceeds %lu B of app flash\n",
+          (unsigned long)(PROGMEM_SIZE - APP_START)
+      );
+    }
     for (int i = 0; i < len; i++) {
       uint32_t offset = (avr_pc - APP_START) % PROGMEM_PAGE_SIZE;
       current_page_buf[offset] = (inst >> (i * 8)) & 0xFF;
@@ -301,7 +323,7 @@ int main(void) {
 
   printf("Final RAM low watermark: %u\n", get_free_ram());
 
-  printf("Done! Program size: %u\n", (uint16_t)(avr_pc - APP_START));
+  printf("Done! Program size: %lu\n", (unsigned long)(avr_pc - APP_START));
   printf("Jumping to app...\n");
   usart_tx_flush(2);
   _delay_ms(1000);
