@@ -43,6 +43,7 @@ typedef struct Fixup {
 static Symbol* symbols = NULL;
 static Fixup* fixups = NULL;
 static uint32_t dasm_pc = 0;
+static uint32_t dasm_base = 0;
 // Set when a symbol or fixup could not be allocated; dasm_emit() then fails
 // instead of silently dropping it (which later shows up as bogus
 // "undefined symbol" errors or, worse, unpatched code).
@@ -95,64 +96,95 @@ int dasm_apply_fixups(
       }
     }
 
+#define SELECT_PAGE(addr)                       \
+  do {                                          \
+    uint32_t _p = (addr) & ~511U;               \
+    if (_p != current_page) {                   \
+      if (page_dirty && write_page) {           \
+        write_page(current_page, page_buf);     \
+      }                                         \
+      current_page = _p;                        \
+      if (read_page) {                          \
+        read_page(current_page, page_buf);      \
+      }                                         \
+      page_dirty = false;                       \
+    }                                           \
+  } while (0)
+
     if (address != 0xFFFFFFFF) {
-      uint32_t patch_page = f->patch_address & ~511U;
-      if (patch_page != current_page) {
-        if (page_dirty && write_page) {
-          write_page(current_page, page_buf);
-        }
-        current_page = patch_page;
-        if (read_page) {
-          read_page(current_page, page_buf);
-        }
-        page_dirty = false;
-      }
-
-      uint32_t page_off = f->patch_address - current_page;
-      uint16_t op = page_buf[page_off] | (page_buf[page_off + 1] << 8);
-
-      if (f->type == 0) {  // RJMP/RCALL (12-bit relative)
-        int32_t diff = (int32_t)(address - (f->patch_address + 2));
-        int32_t k = diff / 2;
-        if (k < -2048 || k > 2047) {
+      if (f->type == 6) {  // 22-bit absolute JMP/CALL (4 bytes, may span pages)
+        uint32_t abs_byte = dasm_base + address;
+        if ((abs_byte & 1U) != 0 || abs_byte >= (1UL << 23)) {
           fprintf(
               stderr,
-              "Assembler error: relative jump to '%s' out of range (%ld)\n",
-              f->name, (long)k
+              "Assembler error: call/jmp target '%s' (0x%lX) out of range\n",
+              f->name, (unsigned long)abs_byte
           );
           status = -1;
         }
-        op |= ((uint16_t)k & 0x0FFF);
-      } else if (f->type == 1) {  // Conditional branch (7-bit relative)
-        int32_t diff = (int32_t)(address - (f->patch_address + 2));
-        int32_t k = diff / 2;
-        if (k < -64 || k > 63) {
-          fprintf(
-              stderr, "Assembler error: branch to '%s' out of range (%ld)\n",
-              f->name, (long)k
-          );
-          status = -1;
-        }
-        op |= (((uint16_t)k & 0x7F) << 3);
-      } else if (f->type == 2) {  // LDI LO8
-        uint8_t k = address & 0xFF;
-        op |= ((k & 0xF0) << 4) | (k & 0x0F);
-      } else if (f->type == 3) {  // LDI HI8
-        uint8_t k = (address >> 8) & 0xFF;
-        op |= ((k & 0xF0) << 4) | (k & 0x0F);
-      } else if (f->type == 4) {  // LDI PM_LO8
-        int32_t rel = (int32_t)(address - (f->patch_address - 4)) / 2;
-        uint8_t k = (uint32_t)rel & 0xFF;
-        op |= ((k & 0xF0) << 4) | (k & 0x0F);
-      } else if (f->type == 5) {  // LDI PM_HI8
-        int32_t rel = (int32_t)(address - (f->patch_address - 6)) / 2;
-        uint8_t k = ((uint32_t)rel >> 8) & 0xFF;
-        op |= ((k & 0xF0) << 4) | (k & 0x0F);
-      }
+        uint32_t k = abs_byte >> 1;
+        SELECT_PAGE(f->patch_address);
+        uint32_t off0 = f->patch_address - current_page;
+        uint16_t w0 = page_buf[off0] | (page_buf[off0 + 1] << 8);
+        w0 |= (uint16_t)((((k >> 17) & 0x1FU) << 4) | ((k >> 16) & 0x01U));
+        page_buf[off0] = w0 & 0xFF;
+        page_buf[off0 + 1] = (w0 >> 8) & 0xFF;
+        page_dirty = true;
 
-      page_buf[page_off] = op & 0xFF;
-      page_buf[page_off + 1] = (op >> 8) & 0xFF;
-      page_dirty = true;
+        SELECT_PAGE(f->patch_address + 2);
+        uint32_t off1 = (f->patch_address + 2) - current_page;
+        page_buf[off1] = k & 0xFF;
+        page_buf[off1 + 1] = (k >> 8) & 0xFF;
+        page_dirty = true;
+      } else {
+        SELECT_PAGE(f->patch_address);
+        uint32_t page_off = f->patch_address - current_page;
+        uint16_t op = page_buf[page_off] | (page_buf[page_off + 1] << 8);
+
+        if (f->type == 0) {  // RJMP/RCALL (12-bit relative)
+          int32_t diff = (int32_t)(address - (f->patch_address + 2));
+          int32_t k = diff / 2;
+          if (k < -2048 || k > 2047) {
+            fprintf(
+                stderr,
+                "Assembler error: relative jump to '%s' out of range (%ld)\n",
+                f->name, (long)k
+            );
+            status = -1;
+          }
+          op |= ((uint16_t)k & 0x0FFF);
+        } else if (f->type == 1) {  // Conditional branch (7-bit relative)
+          int32_t diff = (int32_t)(address - (f->patch_address + 2));
+          int32_t k = diff / 2;
+          if (k < -64 || k > 63) {
+            fprintf(
+                stderr, "Assembler error: branch to '%s' out of range (%ld)\n",
+                f->name, (long)k
+            );
+            status = -1;
+          }
+          op |= (((uint16_t)k & 0x7F) << 3);
+        } else if (f->type == 2) {  // LDI LO8
+          uint8_t k = address & 0xFF;
+          op |= ((k & 0xF0) << 4) | (k & 0x0F);
+        } else if (f->type == 3) {  // LDI HI8
+          uint8_t k = (address >> 8) & 0xFF;
+          op |= ((k & 0xF0) << 4) | (k & 0x0F);
+        } else if (f->type == 4) {  // LDI PM_LO8
+          int32_t rel = (int32_t)(address - (f->patch_address - 4)) / 2;
+          uint8_t k = (uint32_t)rel & 0xFF;
+          op |= ((k & 0xF0) << 4) | (k & 0x0F);
+        } else if (f->type == 5) {  // LDI PM_HI8
+          int32_t rel = (int32_t)(address - (f->patch_address - 6)) / 2;
+          uint8_t k = ((uint32_t)rel >> 8) & 0xFF;
+          op |= ((k & 0xF0) << 4) | (k & 0x0F);
+        }
+
+        page_buf[page_off] = op & 0xFF;
+        page_buf[page_off + 1] = (op >> 8) & 0xFF;
+        page_dirty = true;
+      }
+#undef SELECT_PAGE
     } else {
       fprintf(stderr, "Assembler error: undefined symbol '%s'\n", f->name);
       status = -1;
@@ -342,9 +374,12 @@ void dasm_cleanup(void) {
 
 void dasm_init(void) {
   dasm_pc = 0;
+  dasm_base = 0;
   dasm_oom = false;
   dasm_cleanup();
 }
+
+void dasm_set_base(uint32_t base_byte_addr) { dasm_base = base_byte_addr; }
 
 typedef struct {
   const char* name;
@@ -716,6 +751,62 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
         }
         op = (strcmp(mnemonic, "rcall") == 0 ? 0xD000 : 0xC000) |
              ((uint16_t)k & 0x0FFF);
+        encoded = true;
+      } else if (
+          strcmp(mnemonic, "call") == 0 || strcmp(mnemonic, "jmp") == 0
+      ) {
+        if (num_args != 1) {
+          fprintf(
+              stderr, "Assembler error: invalid target for '%s'\n", mnemonic
+          );
+          return -1;
+        }
+        uint16_t base = (strcmp(mnemonic, "call") == 0) ? 0x940E : 0x940C;
+        uint32_t k = 0;
+        bool resolved = false;
+        uint32_t abs_byte = 0;
+
+        if (args[0].type == ASM_TOK_NUMBER) {
+          if (args[0].value < 0) {
+            fprintf(
+                stderr, "Assembler error: negative target for '%s'\n", mnemonic
+            );
+            return -1;
+          }
+          abs_byte = (uint32_t)args[0].value;
+          resolved = true;
+        } else if (strcmp(args[0].text, ".") == 0) {
+          abs_byte = dasm_base + dasm_pc;
+          resolved = true;
+        } else if (args[0].text[0]) {
+          uint32_t target = find_symbol(args[0].text);
+          if (target == 0xFFFFFFFF) {
+            add_fixup(args[0].text, dasm_pc, 6);
+          } else {
+            abs_byte = dasm_base + target;
+            resolved = true;
+          }
+        } else {
+          fprintf(
+              stderr, "Assembler error: invalid target for '%s'\n", mnemonic
+          );
+          return -1;
+        }
+
+        if (resolved) {
+          if ((abs_byte & 1U) != 0 || abs_byte >= (1UL << 23)) {
+            fprintf(
+                stderr,
+                "Assembler error: '%s' target 0x%lX out of range\n",
+                mnemonic, (unsigned long)abs_byte
+            );
+            return -1;
+          }
+          k = abs_byte >> 1;
+        }
+        op = base | (uint16_t)((((k >> 17) & 0x1FU) << 4) | ((k >> 16) & 0x01U));
+        inst32 = ((k & 0xFFFFU) << 16) | op;
+        emitted_bytes = 4;
         encoded = true;
       } else if (
           find_op(

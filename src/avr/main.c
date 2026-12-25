@@ -18,9 +18,17 @@
 #include "preprocessor.h"
 #include "usart.h"
 
-#define BOOT_SIZE (0xC0 * 512UL)
+#ifndef BOOTSIZE_FUSE
+#define BOOTSIZE_FUSE 0xC0
+#endif
+#define BOOT_SIZE ((uint32_t)(BOOTSIZE_FUSE) * 512UL)
 #define APP_START BOOT_SIZE
 #define CONSOLE_BAUD 2400
+
+_Static_assert(
+    BOOT_SIZE > 0 && BOOT_SIZE < PROGMEM_SIZE,
+    "BOOTSIZE_FUSE out of range for AVR128DB28 flash"
+);
 
 // FUSES = {
 //     .OSCCFG = CLKSEL_OSCHF_gc,
@@ -240,6 +248,7 @@ int main(void) {
     paint_free_ram();
 
     dasm_init();
+    dasm_set_base(APP_START);
     codegen_set_emit_cb(avr_emit_cb);
     codegen_prologue();
     preprocessor_init(console_getchar);

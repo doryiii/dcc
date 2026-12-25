@@ -326,7 +326,7 @@ int test_codegen_isr() {
   out_file = NULL;
 
   const char* required[] = {
-      "rjmp __vector_38\n    nop",
+      "jmp __vector_38\n",
       "__vector_38:\n    push r1\n    push r0\n    in r0, 0x3F ; SREG",
       "out 0x3F, r0 ; SREG\n    pop r0\n    pop r1\n    reti",
   };
@@ -413,7 +413,7 @@ int test_codegen_globals() {
   return 0;
 }
 
-int test_codegen_rcall() {
+int test_codegen_calls() {
   const char* source =
       "int helper(int x) { return x + 1; }\n"
       "int caller(int x) { return forward_fn(x) + helper(x); }\n"
@@ -430,25 +430,22 @@ int test_codegen_rcall() {
   out_file = NULL;
 
   const char* required[] = {
-      "    rcall forward_fn\n",
-      "    rcall helper\n",
-      "    rcall caller\n",
-      "lo8(pm(__global_init - L_get_pc_",
-      "lo8(pm(main - L_get_pc_",
+      "    call forward_fn\n",
+      "    call helper\n",
+      "    call caller\n",
+      "    call __global_init\n",
+      "    call main\n",
   };
   for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
     if (strstr(buffer, required[i]) == NULL) {
-      fprintf(stderr, "FAIL: test_codegen_rcall: missing '%s'\n", required[i]);
+      fprintf(stderr, "FAIL: test_codegen_calls: missing '%s'\n", required[i]);
       ast_free_node(ast);
       return 1;
     }
   }
-  if (strstr(buffer, "pm(helper") != NULL ||
-      strstr(buffer, "pm(caller") != NULL ||
-      strstr(buffer, "pm(forward_fn") != NULL) {
+  if (strstr(buffer, "L_get_pc_") != NULL) {
     fprintf(
-        stderr,
-        "FAIL: test_codegen_rcall: unexpected far PIC thunk for user call\n"
+        stderr, "FAIL: test_codegen_calls: unexpected L_get_pc PIC thunk\n"
     );
     ast_free_node(ast);
     return 1;
@@ -458,7 +455,7 @@ int test_codegen_rcall() {
   codegen_cleanup();
   parser_cleanup();
   ast_free_string_pool();
-  printf("PASS: test_codegen_rcall\n");
+  printf("PASS: test_codegen_calls\n");
   return 0;
 }
 
@@ -578,8 +575,8 @@ int test_codegen_void_ptr_param() {
       "write_byte:\n    push r28\n    push r29\n    in r28, 0x3D ; SPL\n"
       "    in r29, 0x3E ; SPH\n    sbiw r28, 3\n",
       "    std Y+1, r24\n    std Y+2, r25\n    std Y+3, r22\n",
-      "    rcall identity\n",
-      "    rcall write_byte\n",
+      "    call identity\n",
+      "    call write_byte\n",
   };
   for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
     if (strstr(buffer, required[i]) == NULL) {
@@ -662,7 +659,7 @@ int main() {
   failed += test_codegen_unsigned_comparisons();
   failed += test_codegen_isr();
   failed += test_codegen_globals();
-  failed += test_codegen_rcall();
+  failed += test_codegen_calls();
   failed += test_codegen_casts();
   failed += test_codegen_uint8_exprs();
   failed += test_codegen_void_ptr_param();

@@ -4,12 +4,16 @@ COMPILER_SRC = src/compiler/error.c src/compiler/lexer.c src/compiler/ast.c src/
 ASSEMBLER_SRC = src/assembler/dasm.c
 AVR_SRC = src/avr/main.c src/avr/clkctrl.c src/avr/usart.c 
 HEADERS = $(wildcard src/compiler/*.h src/assembler/*.h src/avr/*.h)
-AVR_CFLAGS = -mmcu=avr128db28 -DAVR_TARGET -DF_CPU=24000000U -Wl,--defsym,__flmap=1
+# BOOTSIZE fuse in 512-byte pages:
+#   0xC0 = 96 KB boot / 32 KB app (APP_START = 0x18000)
+#   0x80 = 64 KB boot / 64 KB app (APP_START = 0x10000)
+BOOTSIZE_FUSE ?= 0xC0
+AVR_CFLAGS = -mmcu=avr128db28 -DAVR_TARGET -DF_CPU=24000000U -DBOOTSIZE_FUSE=$(BOOTSIZE_FUSE) -Wl,--defsym,__flmap=1
 AVRDUDE_FLAGS = -p avr128db28 -c snap_updi -P usb -B 5
 SERIAL_PORT ?= auto
 SERIAL_BAUD ?= 2400
 
-.PHONY: all avr load test_device clean
+.PHONY: all avr load fuses test_device clean
 
 all: dcc dasm avr test_lexer test_parser test_codegen test_preprocessor test_dasm
 
@@ -45,12 +49,16 @@ avr: dcc.hex
 load: dcc.hex
 	avrdude $(AVRDUDE_FLAGS) -Uflash:w:$^
 
+fuses:
+	avrdude $(AVRDUDE_FLAGS) -U bootsize:w:$(BOOTSIZE_FUSE):m -U codesize:w:0x00:m -U syscfg1:w:0x0C:m -U bodcfg:w:0x54:m
+
 test_device: dcc dasm dcc.hex
-	python3 tests/device/run.py --port $(SERIAL_PORT) --baud $(SERIAL_BAUD) --avrdude-flags "$(AVRDUDE_FLAGS)"
+	python3 tests/device/run.py --port $(SERIAL_PORT) --baud $(SERIAL_BAUD) --bootsize-fuse $(BOOTSIZE_FUSE) --avrdude-flags "$(AVRDUDE_FLAGS)"
 
 dcc.hex: dcc.elf
 	avr-objcopy -j .text -j .data -j .rodata -j .bss -O ihex $^ $@
 	avr-size $^
+	@test $$(avr-objcopy -I ihex -O binary $@ /dev/stdout | wc -c) -le $$(( $(BOOTSIZE_FUSE) * 512 )) || { echo "Error: bootloader exceeds BOOTSIZE_FUSE ($(BOOTSIZE_FUSE) * 512 B)"; rm -f $@; exit 1; }
 
 dcc.elf: $(AVR_SRC) $(COMPILER_SRC) $(ASSEMBLER_SRC) $(HEADERS)
 	avr-gcc $(AVR_CFLAGS) -Os $(CFLAGS) -Isrc/avr $(filter %.c,$^) -o $@

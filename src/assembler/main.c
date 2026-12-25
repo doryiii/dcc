@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
   FILE* in = stdin;
   FILE* bin_out = NULL;
   FILE* hex_out = NULL;
+  uint32_t base_addr = 0;
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -41,10 +42,17 @@ int main(int argc, char** argv) {
         i + 1 < argc
     ) {
       hex_out = fopen(argv[++i], "w");
+    } else if (
+        (strcmp(argv[i], "--base") == 0 || strcmp(argv[i], "-b") == 0) &&
+        i + 1 < argc
+    ) {
+      base_addr = (uint32_t)strtoul(argv[++i], NULL, 0);
     } else if (argv[i][0] == '-') {
       fprintf(stderr, "Unknown or incomplete argument: %s\n", argv[i]);
       fprintf(
-          stderr, "Usage: %s [input.s] [-o output.bin] [-hex|-h output.hex]\n",
+          stderr,
+          "Usage: %s [input.s] [-o output.bin] [-hex|-h output.hex] "
+          "[--base|-b byte_addr]\n",
           argv[0]
       );
       return 1;
@@ -65,12 +73,13 @@ int main(int argc, char** argv) {
     }
   }
 
-  uint8_t* output_buffer = malloc(16384);
-  memset(output_buffer, 0, 16384);
+  uint8_t* output_buffer = malloc(65536);
+  memset(output_buffer, 0, 65536);
   host_buffer = output_buffer;
   uint32_t pc = 0;
 
   dasm_init();
+  dasm_set_base(base_addr);
 
   char line[256];
   int had_error = 0;
@@ -104,9 +113,19 @@ int main(int argc, char** argv) {
     fclose(bin_out);
   }
   if (hex_out) {
+    uint16_t cur_upper = 0;
     for (uint32_t i = 0; i < pc; i += 16) {
+      uint32_t abs_addr = base_addr + i;
+      uint16_t upper = (uint16_t)(abs_addr >> 16);
+      if (upper != cur_upper) {
+        uint8_t ext[2] = {(uint8_t)(upper >> 8), (uint8_t)(upper & 0xFF)};
+        write_ihex_line(hex_out, 2, 0, 4, ext);
+        cur_upper = upper;
+      }
       uint8_t len = (pc - i > 16) ? 16 : (pc - i);
-      write_ihex_line(hex_out, len, i, 0, &output_buffer[i]);
+      write_ihex_line(
+          hex_out, len, (uint16_t)(abs_addr & 0xFFFF), 0, &output_buffer[i]
+      );
     }
     write_ihex_line(hex_out, 0, 0, 1, NULL);
     fclose(hex_out);

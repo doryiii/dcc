@@ -218,6 +218,80 @@ int test_dasm_errors() {
   return 0;
 }
 
+int test_dasm_call_jmp_and_base() {
+  // Place a forward `call` right at byte offset 510 so its 2 words span the
+  // 512-byte flash page boundary, with non-zero base 0x18000 (word 0xC000) and
+  // target past +4 KB (byte offset 5000 -> abs 0x19388 -> word 0xC9C4).
+  uint8_t buf[6144] = {0};
+  host_buffer = buf;
+  dasm_init();
+  dasm_set_base(0x18000);
+
+  uint32_t pc = 0;
+  uint32_t inst = 0;
+  int len = dasm_emit("back_fn:\n    ret\n", &inst);
+  buf[pc] = inst & 0xFF;
+  buf[pc + 1] = (inst >> 8) & 0xFF;
+  pc += len;
+
+  while (pc < 506) {
+    len = dasm_emit("    nop\n", &inst);
+    buf[pc] = inst & 0xFF;
+    buf[pc + 1] = (inst >> 8) & 0xFF;
+    pc += len;
+  }
+
+  // Backward jmp at pc=506 to back_fn (offset 0 -> abs 0x18000 -> word 0xC000)
+  len = dasm_emit("    jmp back_fn\n", &inst);
+  for (int i = 0; i < len; i++) buf[pc + i] = (inst >> (i * 8)) & 0xFF;
+  pc += len;
+
+  // Forward call at pc=510 (spans page 0 [510..511] and page 1 [512..513])
+  len = dasm_emit("    call far_fn\n", &inst);
+  for (int i = 0; i < len; i++) buf[pc + i] = (inst >> (i * 8)) & 0xFF;
+  pc += len;
+
+  while (pc < 5000) {
+    len = dasm_emit("    nop\n", &inst);
+    buf[pc] = inst & 0xFF;
+    buf[pc + 1] = (inst >> 8) & 0xFF;
+    pc += len;
+  }
+  len = dasm_emit("far_fn:\n    ret\n", &inst);
+  buf[pc] = inst & 0xFF;
+  buf[pc + 1] = (inst >> 8) & 0xFF;
+  pc += len;
+
+  if (dasm_apply_fixups(host_read_page, host_write_page) < 0) {
+    fprintf(stderr, "FAIL: test_dasm_call_jmp_and_base: fixups failed\n");
+    return 1;
+  }
+
+  uint16_t* w = (uint16_t*)buf;
+  // jmp 0x18000 (word 0xC000) at byte 506 (word 253)
+  if (w[253] != 0x940C || w[254] != 0xC000) {
+    fprintf(
+        stderr,
+        "FAIL: backward jmp mismatch: got 0x%04X 0x%04X\n",
+        w[253], w[254]
+    );
+    return 1;
+  }
+  // call 0x19388 (word 0xC9C4) at byte 510 (word 255..256 across page boundary)
+  if (w[255] != 0x940E || w[256] != 0xC9C4) {
+    fprintf(
+        stderr,
+        "FAIL: page-crossing forward call mismatch: got 0x%04X 0x%04X\n",
+        w[255], w[256]
+    );
+    return 1;
+  }
+
+  dasm_cleanup();
+  printf("PASS: test_dasm_call_jmp_and_base\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_dasm_basic();
@@ -225,5 +299,6 @@ int main() {
   failed += test_dasm_or();
   failed += test_dasm_new_opcodes();
   failed += test_dasm_errors();
+  failed += test_dasm_call_jmp_and_base();
   return failed > 0 ? 1 : 0;
 }

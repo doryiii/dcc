@@ -24,8 +24,6 @@ except ImportError:
 
 DEV_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(DEV_DIR))
-APP_START = 0x18000
-EXPECTED_BOOTSIZE = 0xC0
 XON, XOFF = 0x11, 0x13
 
 
@@ -46,9 +44,11 @@ def detect_serial_port():
 
 
 class Runner:
-    def __init__(self, port, baud, avrdude_flags):
+    def __init__(self, port, baud, bootsize_fuse, avrdude_flags):
         self.port = detect_serial_port() if port == "auto" else port
         self.baud = baud
+        self.bootsize_fuse = bootsize_fuse
+        self.app_start = bootsize_fuse * 512
         self.avrdude_cmd = ["avrdude"] + shlex.split(avrdude_flags)
 
     def avrdude(self, extra_args, timeout=90, check=True):
@@ -81,16 +81,19 @@ class Runner:
                 f"Failed to talk to AVR128DB28 via UPDI:\n{r.stderr[-800:]}"
             )
         bootsize = int(m.group(1), 16)
-        if bootsize != EXPECTED_BOOTSIZE:
+        if bootsize != self.bootsize_fuse:
             raise RuntimeError(
                 f"BOOTSIZE fuse is 0x{bootsize:02X}, expected "
-                f"0x{EXPECTED_BOOTSIZE:02X} "
-                f"(run: avrdude ... -U bootsize:w:0xC0:m)"
+                f"0x{self.bootsize_fuse:02X} "
+                f"(run: make fuses BOOTSIZE_FUSE=0x{self.bootsize_fuse:02X})"
             )
         if r.returncode != 0 or "verified" not in (r.stdout + r.stderr):
             print("Flashing updated dcc.hex to device...")
             self.avrdude(["-U", f"flash:w:{hex_path}:i"], timeout=120)
-        print(f"Using UART {self.port} @ {self.baud} baud (dcc.hex verified)")
+        print(
+            f"Using UART {self.port} @ {self.baud} baud "
+            f"(APP_START=0x{self.app_start:X}, dcc.hex verified)"
+        )
 
     def host_compile(self, src_path):
         dcc = os.path.join(ROOT, "dcc")
@@ -102,7 +105,7 @@ class Runner:
             bin_path = tf.name
         try:
             subprocess.run(
-                [dasm, "-o", bin_path],
+                [dasm, "--base", f"0x{self.app_start:X}", "-o", bin_path],
                 input=p1.stdout,
                 text=True,
                 capture_output=True,
@@ -119,7 +122,7 @@ class Runner:
             bin_path = tf.name
         try:
             self.avrdude(
-                ["-T", f"save flash 0x{APP_START:X} {size} {bin_path}:r"],
+                ["-T", f"save flash 0x{self.app_start:X} {size} {bin_path}:r"],
                 timeout=30,
             )
             with open(bin_path, "rb") as f:
@@ -422,13 +425,21 @@ def main():
     ap.add_argument("--port", default="auto", help="UART port (default: auto)")
     ap.add_argument("--baud", type=int, default=2400, help="UART baud rate")
     ap.add_argument(
+        "--bootsize-fuse",
+        type=lambda s: int(s, 0),
+        default=0xC0,
+        help="BOOTSIZE fuse in 512-byte pages (default: 0xC0 -> 0x18000)",
+    )
+    ap.add_argument(
         "--avrdude-flags",
         default="-p avr128db28 -c snap_updi -P usb -B 5",
         help="Flags passed to avrdude",
     )
     args = ap.parse_args()
 
-    runner = Runner(args.port, args.baud, args.avrdude_flags)
+    runner = Runner(
+        args.port, args.baud, args.bootsize_fuse, args.avrdude_flags
+    )
     t0 = time.time()
     runner.preflight()
     test_features(runner)

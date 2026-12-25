@@ -1091,28 +1091,6 @@ static void visit_asm(ASTNode* node) {
   }
 }
 
-// rcall is PC-relative, so calls stay position-independent (the same code runs
-// at 0x0000 or at APP_START) as long as caller and callee are within +-4 KB.
-static void emit_pic_call(const char* target) {
-  EMIT("    rcall %s\n", target);
-}
-
-// Position-independent call with full 64 KB reach, via icall on a PC-relative
-// target. Only used from the startup code, whose callees (__global_init, main)
-// are emitted last and can be more than 4 KB away.
-static void emit_far_pic_call(const char* target) {
-  int l_get_pc = next_label();
-  EMIT("    rcall L_get_pc_%d\n", l_get_pc);
-  EMIT("L_get_pc_%d:\n", l_get_pc);
-  EMIT("    pop r31\n");
-  EMIT("    pop r30\n");
-  EMIT("    ldi r26, lo8(pm(%s - L_get_pc_%d))\n", target, l_get_pc);
-  EMIT("    ldi r27, hi8(pm(%s - L_get_pc_%d))\n", target, l_get_pc);
-  EMIT("    add r30, r26\n");
-  EMIT("    adc r31, r27\n");
-  EMIT("    icall\n");
-}
-
 static void visit_func_call(ASTNode* node) {
   ASTNode* arg = node->first_child;
   int num_args = 0;
@@ -1136,7 +1114,7 @@ static void visit_func_call(ASTNode* node) {
     EMIT("    pop r%d\n", reg);
   }
 
-  emit_pic_call(node->as.call.name);
+  EMIT("    call %s\n", node->as.call.name);
 }
 
 static void visit(ASTNode* node) {
@@ -1250,11 +1228,9 @@ void codegen_prologue(void) {
   state.defined_vectors = 0;
 
   EMIT("; Interrupt Vector Table\n");
-  EMIT("    rjmp __init\n");
-  EMIT("    nop\n");
+  EMIT("    jmp __init\n");
   for (int i = 1; i < AVR128DB28_NUM_VECTORS; i++) {
-    EMIT("    rjmp __vector_%d\n", i);
-    EMIT("    nop\n");
+    EMIT("    jmp __vector_%d\n", i);
   }
   EMIT("__bad_interrupt:\n");
   EMIT("    reti\n\n");
@@ -1283,8 +1259,8 @@ void codegen_prologue(void) {
   EMIT("    rjmp L%d\n", l_bss_loop);
   EMIT("L%d:\n", l_bss_done);
 
-  emit_far_pic_call("__global_init");
-  emit_far_pic_call("main");
+  EMIT("    call __global_init\n");
+  EMIT("    call main\n");
   EMIT("L_inf_loop:\n");
   EMIT("    rjmp L_inf_loop\n\n");
 }
