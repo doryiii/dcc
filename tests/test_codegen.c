@@ -995,6 +995,16 @@ int test_codegen_struct_errors_and_isr_saves() {
   return 0;
 }
 
+int test_codegen_multiline_asm() {
+  EXPECT_ASM(
+      "multiline_asm",
+      "int main(void) { __asm__(\"cli\\n\\tnop\\n\\tsei\"); return 0; }\n",
+      "    cli\n    nop\n    sei\n"
+  );
+  printf("PASS: test_codegen_multiline_asm\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -1018,5 +1028,6 @@ int main() {
   failed += test_codegen_call_and_addr_types();
   failed += test_codegen_size_limits();
   failed += test_codegen_struct_errors_and_isr_saves();
+  failed += test_codegen_multiline_asm();
   return failed > 0 ? 1 : 0;
 }

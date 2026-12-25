@@ -272,6 +272,14 @@ void test_flmap(void) {
   check('w', app[0] == 0x0C && app[1] == 0x94, app[1]);
 }
 
+void test_lexer_literals(void) {
+  __asm__("nop\n\tnop");
+  check(
+      'x', '\x41' == 0x41 && '\033' == 27 && 010 == 8 && 40000U == 0x9C40,
+      '\x41'
+  );
+}
+
 int main(void) {
   uinit();
   uputc('\r');
@@ -286,6 +294,7 @@ int main(void) {
   test_unsigned_shift();
   test_call_types();
   test_flmap();
+  test_lexer_literals();
   uputc(']');
   if (fails == 0) {
     uputc('O');

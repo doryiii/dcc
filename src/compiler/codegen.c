@@ -1495,8 +1495,27 @@ static void visit_expr_stmt(ASTNode* node) {
 }
 
 static void visit_asm(ASTNode* node) {
-  if (node->as.inline_asm.asm_text) {
-    EMIT("    %s\n", node->as.inline_asm.asm_text);
+  // Emit "a\n\tb" as separate lines: the on-chip assembler handles one
+  // instruction per emit callback.
+  const char* p = node->as.inline_asm.asm_text;
+  while (p && *p) {
+    while (*p == '\t' || *p == ' ') p++;
+    const char* nl = strchr(p, '\n');
+    int len = nl ? (int)(nl - p) : (int)strlen(p);
+    // Built by hand: avr-libc's printf doesn't support "%.*s".
+    if (len > 0) {
+      if (len > (int)sizeof(emit_buf) - 6) {
+        compiler_error(
+            "Codegen error at line %d: inline asm line too long\n", node->line
+        );
+      }
+      memcpy(emit_buf, "    ", 4);
+      memcpy(emit_buf + 4, p, len);
+      emit_buf[4 + len] = '\n';
+      emit_buf[5 + len] = '\0';
+      if (emit_cb) emit_cb(emit_buf);
+    }
+    p = nl ? nl + 1 : NULL;
   }
 }
 

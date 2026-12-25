@@ -57,9 +57,77 @@ static void lexeme_clear() {
 }
 
 static void lexeme_append(char c) {
-  if (lexeme && lexeme_len < LEXEME_BUF_SIZE - 1) {
-    lexeme[lexeme_len++] = c;
-    lexeme[lexeme_len] = '\0';
+  if (lexeme_len >= LEXEME_BUF_SIZE - 1) {
+    compiler_error(
+        "Lexer error at line %d: token longer than %d characters\n",
+        current_line, LEXEME_BUF_SIZE - 1
+    );
+  }
+  lexeme[lexeme_len++] = c;
+  lexeme[lexeme_len] = '\0';
+}
+
+// Reads one character of a char/string literal body, decoding escapes:
+// \n \r \t \a \b \f \v \\ \' \" \? \xHH and octal \ooo (incl. \0).
+static int lex_literal_char(void) {
+  char c = advance();
+  if (c != '\\') return (unsigned char)c;
+  char e = advance();
+  switch (e) {
+    case 'n':
+      return '\n';
+    case 'r':
+      return '\r';
+    case 't':
+      return '\t';
+    case 'a':
+      return 7;
+    case 'b':
+      return 8;
+    case 'f':
+      return 12;
+    case 'v':
+      return 11;
+    case '\\':
+    case '\'':
+    case '"':
+    case '?':
+      return (unsigned char)e;
+    case 'x': {
+      int v = 0;
+      int digits = 0;
+      while (isxdigit((unsigned char)peek())) {
+        char h = advance();
+        v = v * 16 + (isdigit((unsigned char)h) ? h - '0'
+                                                : tolower((unsigned char)h) - 'a' + 10);
+        if (++digits > 2) break;
+      }
+      if (digits == 0 || digits > 2) {
+        compiler_error(
+            "Lexer error at line %d: \\x escape needs 1-2 hex digits\n",
+            current_line
+        );
+      }
+      return v;
+    }
+    default:
+      if (e >= '0' && e <= '7') {
+        int v = e - '0';
+        for (int i = 0; i < 2 && peek() >= '0' && peek() <= '7'; i++) {
+          v = v * 8 + (advance() - '0');
+        }
+        if (v > 255) {
+          compiler_error(
+              "Lexer error at line %d: octal escape out of range\n",
+              current_line
+          );
+        }
+        return v;
+      }
+      compiler_error(
+          "Lexer error at line %d: unknown escape sequence '\\%c'\n",
+          current_line, e ? e : '0'
+      );
   }
 }
 
@@ -165,60 +233,73 @@ Token lexer_next_token(void) {
   }
 
   if (isdigit((unsigned char)c)) {
+    int base = 10;
     if (c == '0' && (peek() == 'x' || peek() == 'X')) {
-      lexeme_append(advance());  // skip x/X
+      base = 16;
+      lexeme_append(advance());  // x/X
       while (isxdigit((unsigned char)peek())) lexeme_append(advance());
+      if (lexeme_len == 2) {
+        compiler_error(
+            "Lexer error at line %d: hex literal has no digits\n", current_line
+        );
+      }
     } else {
+      if (c == '0') base = 8;
       while (isdigit((unsigned char)peek())) lexeme_append(advance());
     }
-    return make_number_token((int32_t)strtol(lexeme, NULL, 0), lexeme_len);
+    // strtoul (not strtol) so values >= 0x80000000 don't clamp on AVR's
+    // 32-bit long; a leftover char means e.g. '8' in an octal literal.
+    char* end = NULL;
+    unsigned long v = strtoul(lexeme, &end, base);
+    if (*end != '\0') {
+      compiler_error(
+          "Lexer error at line %d: invalid digit '%c' in literal '%s'\n",
+          current_line, *end, lexeme
+      );
+    }
+    while (peek() == 'u' || peek() == 'U' || peek() == 'l' || peek() == 'L') {
+      advance();
+    }
+    if (isalnum((unsigned char)peek()) || peek() == '_') {
+      compiler_error(
+          "Lexer error at line %d: invalid suffix '%c' on literal '%s'\n",
+          current_line, peek(), lexeme
+      );
+    }
+    return make_number_token((int32_t)v, lexeme_len);
   }
 
   if (c == '\'') {
-    char char_val = 0;
-    if (peek() == '\\') {
-      advance();  // skip backslash
-      char esc = advance();
-      switch (esc) {
-        case 'n':
-          char_val = '\n';
-          break;
-        case 'r':
-          char_val = '\r';
-          break;
-        case 't':
-          char_val = '\t';
-          break;
-        case '0':
-          char_val = '\0';
-          break;
-        case '\\':
-          char_val = '\\';
-          break;
-        case '\'':
-          char_val = '\'';
-          break;
-        case '\"':
-          char_val = '\"';
-          break;
-        default:
-          char_val = esc;
-          break;  // handle unknown gracefully
-      }
-    } else {
-      char_val = advance();
+    if (peek() == '\'' || peek() == '\n' || peek() == '\0') {
+      compiler_error(
+          "Lexer error at line %d: empty or unterminated char literal\n",
+          current_line
+      );
     }
-    if (peek() == '\'') advance();  // skip closing quote
-
-    return make_number_token((unsigned char)char_val, 1);
+    int char_val = lex_literal_char();
+    if (peek() != '\'') {
+      compiler_error(
+          "Lexer error at line %d: unterminated or multi-character char "
+          "literal\n",
+          current_line
+      );
+    }
+    advance();  // closing quote
+    return make_number_token(char_val, 1);
   }
 
   if (c == '"') {
-    lexeme_clear();  // Clear starting "
-    while (peek() != '"' && peek() != '\0') {
-      lexeme_append(advance());
+    lexeme_clear();  // Drop the opening quote
+    while (peek() != '"') {
+      if (peek() == '\n' || peek() == '\0') {
+        compiler_error(
+            "Lexer error at line %d: unterminated string literal\n",
+            current_line
+        );
+      }
+      lexeme_append((char)lex_literal_char());
     }
-    if (peek() == '"') advance();  // skip closing "
+    advance();  // closing quote
     return make_token(TOK_STRING, lexeme, lexeme_len);
   }
 
