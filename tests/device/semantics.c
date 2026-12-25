@@ -236,6 +236,16 @@ void test_block_scopes(void) {
   check('t', inner_seen == 0x53 && x == 0x1237, x);
 }
 
+void test_unsigned_shift(void) {
+  uint16_t u = 0xF123;
+  check(
+      'u',
+      ((u & 0xF000) >> 12) == 0x000F && ((u | 0x8000) >> 8) == 0x00F1 &&
+          (0x8000 >> 4) == 0x0800,
+      (u & 0xF000) >> 12
+  );
+}
+
 int main(void) {
   uinit();
   uputc('\r');
@@ -247,6 +257,7 @@ int main(void) {
   test_ptr_arith();
   test_arrays();
   test_block_scopes();
+  test_unsigned_shift();
   uputc(']');
   if (fails == 0) {
     uputc('O');

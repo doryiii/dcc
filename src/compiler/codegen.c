@@ -1250,10 +1250,8 @@ static void visit_binary_op(ASTNode* node) {
       break;
     }
     case TOK_RSHIFT: {
-      TypeInfo* lt = get_expr_type(node->as.binary.left);
-      bool is_unsigned =
-          lt && (lt->base == TYPE_UINT8 || lt->base == TYPE_UINT16 ||
-                 lt->base == TYPE_POINTER);
+      // uint8_t promotes to int but always has r25 == 0, so asr == lsr there.
+      bool is_unsigned = is_unsigned_expr(node->as.binary.left);
       int l_loop = next_label();
       int l_done = next_label();
       EMIT("    tst r22\n");

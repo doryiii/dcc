@@ -787,6 +787,101 @@ int test_codegen_block_scoping() {
   return 0;
 }
 
+// Compiles src into buf. Returns 1 if the parser/codegen raised
+// compiler_error(), 0 on success. Always resets compiler state afterwards.
+static int compile_src(const char* src, char* buf, size_t n) {
+  jmp_buf err_buf;
+  volatile int failed = 0;
+  memset(buf, 0, n);
+  test_src = src;
+  out_file = fmemopen(buf, n, "w");
+  codegen_set_emit_cb(file_emit_cb);
+  compiler_set_error_buf(&err_buf);
+  if (setjmp(err_buf) != 0) {
+    failed = 1;
+  } else {
+    codegen(parse_program(test_getchar));
+  }
+  compiler_set_error_buf(NULL);
+  fclose(out_file);
+  out_file = NULL;
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_all();
+  ast_free_string_pool();
+  return failed;
+}
+
+static int expect_asm(
+    const char* name, const char* src, const char* const* required, size_t n
+) {
+  static char buf[32768];
+  if (compile_src(src, buf, sizeof(buf))) {
+    fprintf(stderr, "FAIL: %s: unexpected compile error\n", name);
+    return 1;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (strstr(buf, required[i]) == NULL) {
+      fprintf(
+          stderr, "FAIL: %s: missing '%s' in:\n%s\n", name, required[i], buf
+      );
+      return 1;
+    }
+  }
+  return 0;
+}
+
+__attribute__((unused)) static int expect_error(
+    const char* name, const char* src
+) {
+  static char buf[32768];
+  if (!compile_src(src, buf, sizeof(buf))) {
+    fprintf(stderr, "FAIL: %s: expected compile error for:\n%s\n", name, src);
+    return 1;
+  }
+  return 0;
+}
+
+#define EXPECT_ASM(name, src, ...)                                  \
+  do {                                                              \
+    const char* const req_[] = {__VA_ARGS__};                       \
+    if (expect_asm(name, src, req_, sizeof(req_) / sizeof(*req_)))  \
+      return 1;                                                     \
+  } while (0)
+
+#define EXPECT_ERROR(name, src) \
+  do {                          \
+    if (expect_error(name, src)) return 1; \
+  } while (0)
+
+int test_codegen_unsigned_rshift() {
+  // Composite unsigned expressions and >= 0x8000 literals shift in zeros.
+  EXPECT_ASM(
+      "unsigned_rshift",
+      "uint16_t f(uint16_t u) { return (u & 0xF000) >> 12; }\n"
+      "uint16_t g(uint16_t u) { return (u + 1) >> 4; }\n"
+      "int h(void) { return 0x8000 >> 4; }\n",
+      "lsr r25"
+  );
+  static char buf[32768];
+  compile_src(
+      "uint16_t f(uint16_t u) { return (u & 0xF000) >> 12; }\n"
+      "uint16_t g(uint16_t u) { return (u + 1) >> 4; }\n"
+      "int h(void) { return 0x8000 >> 4; }\n",
+      buf, sizeof(buf)
+  );
+  if (strstr(buf, "asr r25")) {
+    fprintf(stderr, "FAIL: unsigned_rshift: unexpected asr in:\n%s\n", buf);
+    return 1;
+  }
+  // Signed int still uses an arithmetic shift.
+  EXPECT_ASM(
+      "signed_rshift", "int f(int s) { return (s + 1) >> 1; }\n", "asr r25"
+  );
+  printf("PASS: test_codegen_unsigned_rshift\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -805,5 +900,6 @@ int main() {
   failed += test_codegen_large_offsets();
   failed += test_codegen_arrays_and_ptr_arith();
   failed += test_codegen_block_scoping();
+  failed += test_codegen_unsigned_rshift();
   return failed > 0 ? 1 : 0;
 }
