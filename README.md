@@ -18,8 +18,9 @@ it directly into the application flash area.
 ## Hardware Configuration (AVR128DB28)
 
 - **BOOTSIZE** fuse needs to be set to `0xC0` (96KB reserved for the bootloader,
-  with 32KB for application code). This is currently hardcoded but can be
-  changed relatively easy to accomodate larger programs (but why?).
+  with 32KB for application code). Keeping a 96KB/32KB split allows the entire
+  32KB application section (`0x18000..0x1FFFF`) to map into AVR128DB28's 32KB
+  `FLMAP` data-space window without complicated bank switching.
 - **Clock** is hardcoded to 24MHz internal oscillator.
 - **Communication** is hardcoded to USART2 @ 2400 Baud (pins PF0 and PF1).
 

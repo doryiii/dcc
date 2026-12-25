@@ -168,7 +168,7 @@ static uint8_t* current_page_buf = NULL;
 
 static void avr_emit_cb(const char* line) {
 #ifdef DEBUG_PRINT_ASM
-  printf_P(PSTR("%s"), line);
+  printf("%s", line);
 #endif
   uint32_t inst;
   int len = dasm_emit(line, &inst);
@@ -220,9 +220,7 @@ int main(void) {
     if (setjmp(err_buf) != 0) {
       usart_resume_rx(2);
       if (!eof_reached) {
-        printf_P(
-            PSTR("Compilation failed; discarding input until EOT/NULL...\n")
-        );
+        printf("Compilation failed; discarding input until EOT/NULL...\n");
         while (!eof_reached) {
           while (!usart_available(2));
           uint8_t c = usart_getc(2);
@@ -243,8 +241,8 @@ int main(void) {
     memset(current_page_buf, 0xFF, PROGMEM_PAGE_SIZE);
     avr_pc = APP_START;
 
-    printf_P(PSTR("Enter C source ending with EOT or NULL.\n"));
-    printf_P(PSTR("Free RAM: %u\n====================\n"), get_free_ram());
+    printf("Enter C source ending with EOT or NULL.\n");
+    printf("Free RAM: %u\n====================\n", get_free_ram());
     paint_free_ram();
 
     dasm_init();
@@ -266,9 +264,9 @@ int main(void) {
     if (offset > 0) {
       write_page(avr_pc - offset, current_page_buf);
     }
-    printf_P(PSTR("\nCodegen RAM low watermark: %u\n"), min_free_ram());
+    printf("\nCodegen RAM low watermark: %u\n", min_free_ram());
 
-    printf_P(PSTR("Code generation done. Applying fixups...\n"));
+    printf("Code generation done. Applying fixups...\n");
     if (dasm_apply_fixups(dasm_read_page_cb, dasm_write_page_cb) < 0) {
       compiler_error("Fixup resolution failed\n");
     }
@@ -287,10 +285,10 @@ int main(void) {
   free(current_page_buf);
   current_page_buf = NULL;
 
-  printf_P(PSTR("Final RAM low watermark: %u\n"), get_free_ram());
+  printf("Final RAM low watermark: %u\n", get_free_ram());
 
-  printf_P(PSTR("Done! Program size: %u\n"), (uint16_t)(avr_pc - APP_START));
-  printf_P(PSTR("Jumping to app...\n"));
+  printf("Done! Program size: %u\n", (uint16_t)(avr_pc - APP_START));
+  printf("Jumping to app...\n");
   usart_tx_flush(2);
   _delay_ms(1000);
 
