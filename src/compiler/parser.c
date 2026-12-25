@@ -556,32 +556,38 @@ static ASTNode* parse_declaration() {
       match(TOK_LPAREN);
 
       // params
-      if (check(TOK_VOID) &&
-          current_token.length == 4) {  // small hack: need to peek if it's void
-                                        // parameter or just a bad type.
-        advance_token();
-      } else {
-        while (!check(TOK_RPAREN) && !check(TOK_EOF)) {
-          TypeInfo* ptype = parse_type();
-          if (!ptype) {
-            compiler_error(
-                "Error at line %d: expected parameter type\n",
-                current_token.line
-            );
+      while (!check(TOK_RPAREN) && !check(TOK_EOF)) {
+        TypeInfo* ptype = parse_type();
+        if (!ptype) {
+          compiler_error(
+              "Error at line %d: expected parameter type\n", current_token.line
+          );
+        }
+        if (ptype->base == TYPE_VOID) {
+          ast_free_type(ptype);
+          if (!node->first_child && check(TOK_RPAREN)) {
+            break;
           }
-          ASTNode* pdecl = ast_create_node(AST_VAR_DECL, current_token.line);
-          pdecl->as.decl.var_type = ptype;
-          if (check(TOK_IDENTIFIER)) {
-            pdecl->as.decl.name = intern_string(current_token.text);
-            advance_token();
-          } else {
-            compiler_error(
-                "Error at line %d: expected parameter name\n",
-                current_token.line
-            );
-          }
-          ast_add_child(node, pdecl);
-          if (check(TOK_COMMA)) advance_token();
+          compiler_error(
+              "Error at line %d: parameter cannot have type void\n",
+              current_token.line
+          );
+        }
+        ASTNode* pdecl = ast_create_node(AST_VAR_DECL, current_token.line);
+        pdecl->as.decl.var_type = ptype;
+        if (check(TOK_IDENTIFIER)) {
+          pdecl->as.decl.name = intern_string(current_token.text);
+          advance_token();
+        } else {
+          compiler_error(
+              "Error at line %d: expected parameter name\n", current_token.line
+          );
+        }
+        ast_add_child(node, pdecl);
+        if (check(TOK_COMMA)) {
+          advance_token();
+        } else {
+          break;
         }
       }
       match(TOK_RPAREN);

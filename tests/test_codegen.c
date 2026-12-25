@@ -553,6 +553,53 @@ int test_codegen_uint8_exprs() {
   return 0;
 }
 
+int test_codegen_void_ptr_param() {
+  const char* source =
+      "void write_byte(void* dst, uint8_t val) {\n"
+      "  *(uint8_t*)dst = val;\n"
+      "}\n"
+      "void* identity(void* p) { return p; }\n"
+      "int main(void) {\n"
+      "  uint8_t x = 0;\n"
+      "  write_byte(identity(&x), 0x5A);\n"
+      "  return x;\n"
+      "}\n";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  const char* required[] = {
+      "write_byte:\n    push r28\n    push r29\n    in r28, 0x3D ; SPL\n"
+      "    in r29, 0x3E ; SPH\n    sbiw r28, 3\n",
+      "    std Y+1, r24\n    std Y+2, r25\n    std Y+3, r22\n",
+      "    rcall identity\n",
+      "    rcall write_byte\n",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(
+          stderr, "FAIL: test_codegen_void_ptr_param: missing '%s'\n",
+          required[i]
+      );
+      ast_free_node(ast);
+      return 1;
+    }
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_void_ptr_param\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -567,5 +614,6 @@ int main() {
   failed += test_codegen_rcall();
   failed += test_codegen_casts();
   failed += test_codegen_uint8_exprs();
+  failed += test_codegen_void_ptr_param();
   return failed > 0 ? 1 : 0;
 }

@@ -717,6 +717,11 @@ static void visit_assign(ASTNode* node) {
   EMIT("    pop r24\n");
 
   TypeInfo* t = get_expr_type(node->as.binary.left);
+  if (t && t->base == TYPE_VOID) {
+    compiler_error(
+        "Codegen error at line %d: cannot dereference void*\n", node->line
+    );
+  }
   int size = 1;
   if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
             t->base == TYPE_POINTER))
@@ -736,6 +741,11 @@ static void visit_unary_op(ASTNode* node) {
     visit(node->as.single_expr.expr);  // address in r24:r25
     EMIT("    movw r30, r24\n");
     TypeInfo* t = get_expr_type(node);
+    if (t && t->base == TYPE_VOID) {
+      compiler_error(
+          "Codegen error at line %d: cannot dereference void*\n", node->line
+      );
+    }
     int size = 1;
     if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
               t->base == TYPE_POINTER))
