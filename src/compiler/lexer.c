@@ -63,15 +63,16 @@ static void lexeme_append(char c) {
 static Token make_token(TokenType type, const char* text, int length) {
   Token token;
   token.type = type;
+  token.text = text;
+  token.int_val = 0;
   token.line = current_line;
   token.length = length;
-  if (text && length > 0) {
-    token.text = (char*)malloc(length + 1);
-    memcpy(token.text, text, length);
-    token.text[length] = '\0';
-  } else {
-    token.text = NULL;
-  }
+  return token;
+}
+
+static Token make_number_token(int32_t val, int length) {
+  Token token = make_token(TOK_NUMBER, NULL, length);
+  token.int_val = val;
   return token;
 }
 
@@ -107,7 +108,7 @@ static Token check_keyword_or_id(const char* text, int length) {
 Token lexer_next_token(void) {
   while (1) {
     // skip whitespace
-    while (isspace(peek())) {
+    while (isspace((unsigned char)peek())) {
       advance();
     }
 
@@ -153,21 +154,21 @@ Token lexer_next_token(void) {
   char c = advance();
   lexeme_append(c);
 
-  if (isalpha(c) || c == '_') {
-    while (isalnum(peek()) || peek() == '_') {
+  if (isalpha((unsigned char)c) || c == '_') {
+    while (isalnum((unsigned char)peek()) || peek() == '_') {
       lexeme_append(advance());
     }
     return check_keyword_or_id(lexeme, lexeme_len);
   }
 
-  if (isdigit(c)) {
+  if (isdigit((unsigned char)c)) {
     if (c == '0' && (peek() == 'x' || peek() == 'X')) {
       lexeme_append(advance());  // skip x/X
-      while (isxdigit(peek())) lexeme_append(advance());
+      while (isxdigit((unsigned char)peek())) lexeme_append(advance());
     } else {
-      while (isdigit(peek())) lexeme_append(advance());
+      while (isdigit((unsigned char)peek())) lexeme_append(advance());
     }
-    return make_token(TOK_NUMBER, lexeme, lexeme_len);
+    return make_number_token((int32_t)strtol(lexeme, NULL, 0), lexeme_len);
   }
 
   if (c == '\'') {
@@ -206,9 +207,7 @@ Token lexer_next_token(void) {
     }
     if (peek() == '\'') advance();  // skip closing quote
 
-    lexeme_clear();
-    lexeme_len = sprintf(lexeme, "%u", (unsigned char)char_val);
-    return make_token(TOK_NUMBER, lexeme, lexeme_len);
+    return make_number_token((unsigned char)char_val, 1);
   }
 
   if (c == '"') {
@@ -304,13 +303,6 @@ Token lexer_next_token(void) {
   }
 
   return make_token(TOK_ERROR, lexeme, 1);
-}
-
-void lexer_free_token(Token* token) {
-  if (token->text) {
-    free(token->text);
-    token->text = NULL;
-  }
 }
 
 const char* lexer_token_type_name(TokenType type) {

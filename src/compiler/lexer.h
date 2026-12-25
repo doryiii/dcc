@@ -67,7 +67,8 @@ typedef enum {
 
 typedef struct {
   TokenType type;
-  char* text;  // Null-terminated string
+  const char* text;  // Valid until next lexer_next_token() / lexer_cleanup()
+  int32_t int_val;   // Parsed value for TOK_NUMBER
   int length;
   int line;
 } Token;
@@ -75,7 +76,6 @@ typedef struct {
 void lexer_init(int (*getchar_cb)(void));
 void lexer_cleanup(void);
 Token lexer_next_token(void);
-void lexer_free_token(Token* token);
 const char* lexer_token_type_name(TokenType type);
 
 #endif

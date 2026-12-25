@@ -24,11 +24,11 @@ int test_lexer_basic() {
           stderr, "FAIL: test_lexer_basic index %d: expected %s, got %s\n", i,
           lexer_token_type_name(expected[i]), lexer_token_type_name(t.type)
       );
-      lexer_free_token(&t);
+      lexer_cleanup();
       return 1;
     }
-    lexer_free_token(&t);
   }
+  lexer_cleanup();
   printf("PASS: test_lexer_basic\n");
   return 0;
 }
@@ -54,11 +54,11 @@ int test_lexer_operators() {
           stderr, "FAIL: test_lexer_operators index %d: expected %s, got %s\n",
           i, lexer_token_type_name(expected[i]), lexer_token_type_name(t.type)
       );
-      lexer_free_token(&t);
+      lexer_cleanup();
       return 1;
     }
-    lexer_free_token(&t);
   }
+  lexer_cleanup();
   printf("PASS: test_lexer_operators\n");
   return 0;
 }
@@ -79,11 +79,21 @@ int test_lexer_char_literal() {
           "FAIL: test_lexer_char_literal index %d: expected %s, got %s\n", i,
           lexer_token_type_name(expected[i]), lexer_token_type_name(t.type)
       );
-      lexer_free_token(&t);
+      lexer_cleanup();
       return 1;
     }
-    lexer_free_token(&t);
+    if (i == 3 && t.int_val != 'a') {
+      fprintf(stderr, "FAIL: expected 'a' == 97, got %d\n", (int)t.int_val);
+      lexer_cleanup();
+      return 1;
+    }
+    if (i == 5 && t.int_val != '\n') {
+      fprintf(stderr, "FAIL: expected '\\n' == 10, got %d\n", (int)t.int_val);
+      lexer_cleanup();
+      return 1;
+    }
   }
+  lexer_cleanup();
   printf("PASS: test_lexer_char_literal\n");
   return 0;
 }
@@ -105,12 +115,40 @@ int test_lexer_asm() {
           stderr, "FAIL: test_lexer_asm index %d: expected %s, got %s\n", i,
           lexer_token_type_name(expected[i]), lexer_token_type_name(t.type)
       );
-      lexer_free_token(&t);
+      lexer_cleanup();
       return 1;
     }
-    lexer_free_token(&t);
   }
+  lexer_cleanup();
   printf("PASS: test_lexer_asm\n");
+  return 0;
+}
+
+int test_lexer_number_values() {
+  const char* source = "0 42 0x1234 65535 foo_bar";
+  test_src = source;
+  lexer_init(test_getchar);
+
+  int32_t expected_nums[] = {0, 42, 0x1234, 65535};
+  for (int i = 0; i < 4; i++) {
+    Token t = lexer_next_token();
+    if (t.type != TOK_NUMBER || t.int_val != expected_nums[i]) {
+      fprintf(
+          stderr, "FAIL: test_lexer_number_values[%d]: got type=%s val=%ld\n",
+          i, lexer_token_type_name(t.type), (long)t.int_val
+      );
+      lexer_cleanup();
+      return 1;
+    }
+  }
+  Token id = lexer_next_token();
+  if (id.type != TOK_IDENTIFIER || strcmp(id.text, "foo_bar") != 0) {
+    fprintf(stderr, "FAIL: test_lexer_number_values id mismatch\n");
+    lexer_cleanup();
+    return 1;
+  }
+  lexer_cleanup();
+  printf("PASS: test_lexer_number_values\n");
   return 0;
 }
 
@@ -120,5 +158,6 @@ int main() {
   failed += test_lexer_operators();
   failed += test_lexer_char_literal();
   failed += test_lexer_asm();
+  failed += test_lexer_number_values();
   return failed > 0 ? 1 : 0;
 }

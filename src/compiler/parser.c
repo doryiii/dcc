@@ -8,10 +8,7 @@
 
 static Token current_token;
 
-static void advance_token() {
-  lexer_free_token(&current_token);
-  current_token = lexer_next_token();
-}
+static void advance_token() { current_token = lexer_next_token(); }
 
 static void match(TokenType type) {
   if (current_token.type == type) {
@@ -89,8 +86,7 @@ static ASTNode* parse_primary() {
   ASTNode* node = NULL;
   if (check(TOK_NUMBER)) {
     node = ast_create_node(AST_NUMBER, current_token.line);
-    node->as.number.int_val =
-        strtol(current_token.text, NULL, 0);  // Handles 0x
+    node->as.number.int_val = current_token.int_val;
     advance_token();
   } else if (check(TOK_IDENTIFIER)) {
     node = ast_create_node(AST_VAR_ACCESS, current_token.line);
@@ -528,7 +524,7 @@ static ASTNode* parse_declaration() {
       if (check(TOK_LBRACKET)) {
         advance_token();
         if (check(TOK_NUMBER)) {
-          mem->as.decl.array_size = strtol(current_token.text, NULL, 0);
+          mem->as.decl.array_size = current_token.int_val;
           advance_token();
         }
         match(TOK_RBRACKET);
@@ -610,7 +606,7 @@ static ASTNode* parse_declaration() {
 }
 
 void parser_cleanup(void) {
-  lexer_free_token(&current_token);
+  current_token.text = NULL;
   lexer_cleanup();
 }
 
