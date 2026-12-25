@@ -509,6 +509,50 @@ int test_codegen_casts() {
   return 0;
 }
 
+int test_codegen_uint8_exprs() {
+  const char* source =
+      "uint8_t g = 0;\n"
+      "uint8_t trunc_ret(int x) { return x; }\n"
+      "int main(void) {\n"
+      "  uint8_t* p = &g;\n"
+      "  int a = ++(*p);\n"
+      "  int b = (g = 0x1234);\n"
+      "  return a + b + trunc_ret(0x5678);\n"
+      "}\n";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  const char* required[] = {
+      "    ld r24, Z\n    inc r24\n    st Z, r24\n    clr r25\n",
+      "    pop r25\n    pop r24\n    st Z, r24\n    clr r25\n",
+      "    ldd r24, Y+1\n    ldd r25, Y+2\n    clr r25\n"
+      "    rjmp L_end_trunc_ret\n",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(
+          stderr, "FAIL: test_codegen_uint8_exprs: missing '%s'\n", required[i]
+      );
+      ast_free_node(ast);
+      return 1;
+    }
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_uint8_exprs\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -522,5 +566,6 @@ int main() {
   failed += test_codegen_globals();
   failed += test_codegen_rcall();
   failed += test_codegen_casts();
+  failed += test_codegen_uint8_exprs();
   return failed > 0 ? 1 : 0;
 }

@@ -48,6 +48,7 @@ typedef struct {
   uint16_t next_global_addr;
   int label_count;
   char* current_func_end_label;
+  TypeInfo* current_func_return_type;
   uint64_t defined_vectors;
 } CodegenState;
 
@@ -291,6 +292,7 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
   char end_label[64];
   snprintf(end_label, sizeof(end_label), "L_end_%s", node->as.decl.name);
   state.current_func_end_label = end_label;
+  state.current_func_return_type = node->as.decl.var_type;
 
   EMIT(".global %s\n", node->as.decl.name);
   EMIT("%s:\n", node->as.decl.name);
@@ -377,6 +379,7 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
     EMIT("    ret\n\n");
   }
   state.current_func_end_label = NULL;
+  state.current_func_return_type = NULL;
 }
 
 static bool is_unsigned_expr(ASTNode* node);
@@ -721,6 +724,7 @@ static void visit_assign(ASTNode* node) {
 
   if (size == 1) {
     EMIT("    st Z, r24\n");
+    EMIT("    clr r25\n");
   } else {
     EMIT("    st Z, r24\n");
     EMIT("    std Z+1, r25\n");
@@ -763,6 +767,7 @@ static void visit_unary_op(ASTNode* node) {
       else
         EMIT("    dec r24\n");
       EMIT("    st Z, r24\n");
+      EMIT("    clr r25\n");
     } else {
       EMIT("    ld r24, Z\n");
       EMIT("    ldd r25, Z+1\n");
@@ -1017,6 +1022,10 @@ static void visit_number(ASTNode* node) {
 static void visit_return(ASTNode* node) {
   if (node->as.single_expr.expr) {
     visit(node->as.single_expr.expr);
+    if (state.current_func_return_type &&
+        state.current_func_return_type->base == TYPE_UINT8) {
+      EMIT("    clr r25\n");
+    }
   }
   EMIT("    rjmp %s\n", state.current_func_end_label);
 }
