@@ -525,7 +525,9 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
     EMIT("    in r0, 0x3F ; SREG\n");
     EMIT("    push r0\n");
     EMIT("    clr r1\n");
-    for (int r = 16; r <= 27; r++) {
+    // r8..r15 carry arguments 6..9 of an in-flight call in the interrupted
+    // code, and any function the ISR calls may load them.
+    for (int r = 8; r <= 27; r++) {
       EMIT("    push r%d\n", r);
     }
     EMIT("    push r30\n");
@@ -593,7 +595,7 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
   if (is_isr) {
     EMIT("    pop r31\n");
     EMIT("    pop r30\n");
-    for (int r = 27; r >= 16; r--) {
+    for (int r = 27; r >= 8; r--) {
       EMIT("    pop r%d\n", r);
     }
     EMIT("    pop r0\n");
