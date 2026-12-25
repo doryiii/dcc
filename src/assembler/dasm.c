@@ -43,10 +43,17 @@ typedef struct Fixup {
 static Symbol* symbols = NULL;
 static Fixup* fixups = NULL;
 static uint32_t dasm_pc = 0;
+// Set when a symbol or fixup could not be allocated; dasm_emit() then fails
+// instead of silently dropping it (which later shows up as bogus
+// "undefined symbol" errors or, worse, unpatched code).
+static bool dasm_oom = false;
 
 void dasm_add_symbol(const char* name, uint32_t address) {
   Symbol* s = (Symbol*)malloc(sizeof(Symbol) + strlen(name) + 1);
-  if (!s) return;
+  if (!s) {
+    dasm_oom = true;
+    return;
+  }
   strcpy(s->name, name);
   s->address = address;
   s->next = symbols;
@@ -55,7 +62,10 @@ void dasm_add_symbol(const char* name, uint32_t address) {
 
 static void add_fixup(const char* name, uint32_t patch_address, uint8_t type) {
   Fixup* f = (Fixup*)malloc(sizeof(Fixup) + strlen(name) + 1);
-  if (!f) return;
+  if (!f) {
+    dasm_oom = true;
+    return;
+  }
   strcpy(f->name, name);
   f->patch_address = patch_address;
   f->type = type;
@@ -332,6 +342,7 @@ void dasm_cleanup(void) {
 
 void dasm_init(void) {
   dasm_pc = 0;
+  dasm_oom = false;
   dasm_cleanup();
 }
 
@@ -463,7 +474,7 @@ static int parse_ptr_mode(AsmToken* args, int start, int end, uint16_t* mode) {
 
 #define MAX_ASM_ARGS 16
 
-int dasm_emit(const char* asm_line, uint32_t* out_inst) {
+static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
   const char* s = asm_line;
   AsmToken t;
   while ((t = next_asm_token(&s)).type != ASM_TOK_EOF) {
@@ -917,4 +928,13 @@ int dasm_emit(const char* asm_line, uint32_t* out_inst) {
     }
   }
   return 0;
+}
+
+int dasm_emit(const char* asm_line, uint32_t* out_inst) {
+  int len = dasm_emit_line(asm_line, out_inst);
+  if (dasm_oom) {
+    fprintf(stderr, "Assembler error: out of memory\n");
+    return -1;
+  }
+  return len;
 }

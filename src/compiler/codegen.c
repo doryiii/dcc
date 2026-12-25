@@ -1,5 +1,6 @@
 #include "codegen.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,12 +57,22 @@ static void (*emit_cb)(const char*) = NULL;
 
 void codegen_set_emit_cb(void (*cb)(const char*)) { emit_cb = cb; }
 
-#define EMIT(...)                                \
-  do {                                           \
-    char __buf[128];                             \
-    snprintf(__buf, sizeof(__buf), __VA_ARGS__); \
-    if (emit_cb) emit_cb(__buf);                 \
-  } while (0)
+// One shared line buffer instead of a 128-byte buffer in every caller's stack
+// frame: codegen recursion is deep, and on the AVR the per-frame buffers
+// were the bulk of its stack usage. emit_cb must not re-enter EMIT.
+static char emit_buf[128];
+
+__attribute__((format(printf, 1, 2))) static void emit_fmt(
+    const char* fmt, ...
+) {
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(emit_buf, sizeof(emit_buf), fmt, ap);
+  va_end(ap);
+  if (emit_cb) emit_cb(emit_buf);
+}
+
+#define EMIT(...) emit_fmt(__VA_ARGS__)
 
 static void visit_struct_decl(ASTNode* node) {
   StructDef* sd = (StructDef*)calloc(1, sizeof(StructDef));
@@ -111,6 +122,7 @@ static Member* find_member(StructDef* sd, char* name) {
 
 static void push_symbol(char* name, int offset, TypeInfo* type) {
   Symbol* s = (Symbol*)malloc(sizeof(Symbol));
+  if (!s) compiler_error("Error: Out of memory\n");
   s->name = intern_string(name);
   s->offset = offset;
   s->type = type;
@@ -252,7 +264,8 @@ static int parse_isr_vector(ASTNode* node) {
   return (int)vec;
 }
 
-static void visit_func_decl(ASTNode* node) {
+// noinline: keeps end_label[] out of the recursive visit() stack frame.
+__attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
   clear_symbols();
   int isr_vec = parse_isr_vector(node);
   bool is_isr = (isr_vec > 0);
@@ -1053,6 +1066,7 @@ static void visit_func_call(ASTNode* node) {
 
 static void visit(ASTNode* node) {
   if (!node) return;
+  compiler_check_stack();
   switch (node->type) {
     case AST_PROGRAM:
       visit_program(node);

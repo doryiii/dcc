@@ -129,13 +129,38 @@ static uint16_t get_free_ram(void) {
   return free_memory;
 }
 
+#define RAM_PAINT 0xC5
+
+static char* heap_top(void) {
+  extern char __heap_start;
+  return __brkval ? (char*)__brkval : &__heap_start;
+}
+
+// Fill the gap between heap and stack with a known pattern so the deepest
+// stack excursion can be measured afterwards with min_free_ram().
+static void paint_free_ram(void) {
+  char* p = heap_top();
+  char* end = (char*)SP - 64;
+  while (p < end) *p++ = (char)RAM_PAINT;
+}
+
+// Smallest heap-to-stack gap seen since paint_free_ram(). Conservative: heap
+// memory freed back above __brkval counts as used.
+static uint16_t min_free_ram(void) {
+  char* start = heap_top();
+  char* p = start;
+  char* end = (char*)SP;
+  while (p < end && *p == (char)RAM_PAINT) p++;
+  return (uint16_t)(p - start);
+}
+
 
 static uint32_t avr_pc = APP_START;
 static uint8_t* current_page_buf = NULL;
 
 static void avr_emit_cb(const char* line) {
 #ifdef DEBUG_PRINT_ASM
-  printf_P(PSTR("%s\r"), line);
+  printf_P(PSTR("%s"), line);
 #endif
   uint32_t inst;
   int len = dasm_emit(line, &inst);
@@ -176,6 +201,9 @@ int main(void) {
   sei();
 
   _delay_ms(1000);
+  // Keep malloc() from handing out memory the stack will need; deep
+  // recursion is separately guarded by compiler_check_stack().
+  __malloc_margin = COMPILER_STACK_RESERVE;
   current_page_buf = (uint8_t*)malloc(PROGMEM_PAGE_SIZE);
   static jmp_buf err_buf;
   compiler_set_error_buf(&err_buf);
@@ -185,7 +213,7 @@ int main(void) {
       usart_resume_rx(2);
       if (!eof_reached) {
         printf_P(
-            PSTR("Compilation failed; discarding input until EOT/NULL...\r\n")
+            PSTR("Compilation failed; discarding input until EOT/NULL...\n")
         );
         while (!eof_reached) {
           while (!usart_available(2));
@@ -207,8 +235,9 @@ int main(void) {
     memset(current_page_buf, 0xFF, PROGMEM_PAGE_SIZE);
     avr_pc = APP_START;
 
-    printf_P(PSTR("Enter C source ending with EOT or NULL.\r\n"));
-    printf_P(PSTR("Free RAM: %u\r\n====================\r\n"), get_free_ram());
+    printf_P(PSTR("Enter C source ending with EOT or NULL.\n"));
+    printf_P(PSTR("Free RAM: %u\n====================\n"), get_free_ram());
+    paint_free_ram();
 
     dasm_init();
     codegen_set_emit_cb(avr_emit_cb);
@@ -228,9 +257,9 @@ int main(void) {
     if (offset > 0) {
       write_page(avr_pc - offset, current_page_buf);
     }
-    printf_P(PSTR("\r\nCodegen RAM low watermark: %u\r\n"), get_free_ram());
+    printf_P(PSTR("\nCodegen RAM low watermark: %u\n"), min_free_ram());
 
-    printf_P(PSTR("Code generation done. Applying fixups...\r\n"));
+    printf_P(PSTR("Code generation done. Applying fixups...\n"));
     if (dasm_apply_fixups(dasm_read_page_cb, dasm_write_page_cb) < 0) {
       compiler_error("Fixup resolution failed\n");
     }
@@ -249,10 +278,10 @@ int main(void) {
   free(current_page_buf);
   current_page_buf = NULL;
 
-  printf_P(PSTR("Final RAM low watermark: %u\r\n"), get_free_ram());
+  printf_P(PSTR("Final RAM low watermark: %u\n"), get_free_ram());
 
-  printf_P(PSTR("Done! Program size: %u\r\n"), (uint16_t)(avr_pc - APP_START));
-  printf_P(PSTR("Jumping to app...\r\n"));
+  printf_P(PSTR("Done! Program size: %u\n"), (uint16_t)(avr_pc - APP_START));
+  printf_P(PSTR("Jumping to app...\n"));
   usart_tx_flush(2);
   _delay_ms(1000);
 

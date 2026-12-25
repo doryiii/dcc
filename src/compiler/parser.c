@@ -173,6 +173,7 @@ static ASTNode* parse_postfix() {
 }
 
 static ASTNode* parse_unary() {
+  compiler_check_stack();
   if (check(TOK_STAR) || check(TOK_AMP) || check(TOK_INC) || check(TOK_DEC) ||
       check(TOK_MINUS) || check(TOK_NOT)) {
     ASTNode* node = ast_create_node(AST_UNARY_OP, current_token.line);
@@ -326,7 +327,10 @@ static ASTNode* parse_assignment() {
   return left;
 }
 
-static ASTNode* parse_expr() { return parse_assignment(); }
+static ASTNode* parse_expr() {
+  compiler_check_stack();
+  return parse_assignment();
+}
 
 static ASTNode* parse_block() {
   ASTNode* node = ast_create_node(AST_BLOCK, current_token.line);
@@ -369,6 +373,7 @@ static ASTNode* parse_block() {
 }
 
 static ASTNode* parse_statement() {
+  compiler_check_stack();
   if (check(TOK_IF)) {
     ASTNode* node = ast_create_node(AST_IF, current_token.line);
     advance_token();
