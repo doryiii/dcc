@@ -122,10 +122,64 @@ int test_parser_error_recovery() {
   return 0;
 }
 
+int test_parser_precedence_and_associativity() {
+  const char* source =
+      "int main(void) {\n"
+      "  int a = 0;\n"
+      "  int b = 0;\n"
+      "  a = b = 10 - 3 - 2 + 4 * 5;\n"
+      "  int c = 1 || 2 && 3 | 4 ^ 5 & 6 == 7 < 8 << 9 + 10 * 11;\n"
+      "  return a + c;\n"
+      "}\n";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+  if (!ast || !ast->first_child) {
+    fprintf(stderr, "FAIL: parse_program failed in precedence test\n");
+    return 1;
+  }
+
+  // Verify `a = b = ((((10 - 3) - 2) + (4 * 5)))` AST structure
+  ASTNode* fn = ast->first_child;
+  ASTNode* stmt =
+      fn->as.decl.body->first_child->next_sibling->next_sibling;  // a = b = ...
+  ASTNode* outer_assign = stmt->as.single_expr.expr;
+  if (outer_assign->type != AST_ASSIGN ||
+      outer_assign->as.binary.right->type != AST_ASSIGN) {
+    fprintf(stderr, "FAIL: expected right-associative AST_ASSIGN\n");
+    ast_free_node(ast);
+    return 1;
+  }
+  ASTNode* sum = outer_assign->as.binary.right->as.binary.right;  // (...) + (4*5)
+  if (sum->type != AST_BINARY_OP || sum->as.binary.op != TOK_PLUS ||
+      sum->as.binary.right->as.binary.op != TOK_STAR ||
+      sum->as.binary.left->as.binary.op != TOK_MINUS ||
+      sum->as.binary.left->as.binary.left->as.binary.op != TOK_MINUS) {
+    fprintf(stderr, "FAIL: unexpected precedence/associativity AST shape\n");
+    ast_free_node(ast);
+    return 1;
+  }
+
+  // Verify second expression folds top-level at TOK_LOG_OR (`1 || (...)`)
+  ASTNode* c_decl = stmt->next_sibling;
+  ASTNode* c_rhs = c_decl->first_child->as.binary.right;
+  if (c_rhs->type != AST_BINARY_OP || c_rhs->as.binary.op != TOK_LOG_OR) {
+    fprintf(stderr, "FAIL: expected TOK_LOG_OR at root of precedence chain\n");
+    ast_free_node(ast);
+    return 1;
+  }
+
+  ast_free_node(ast);
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_parser_precedence_and_associativity\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_parser_led_blink();
   failed += test_parser_error_recovery();
+  failed += test_parser_precedence_and_associativity();
 
   if (failed == 0) {
     printf("All tests passed!\n");

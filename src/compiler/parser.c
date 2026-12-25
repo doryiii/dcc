@@ -189,138 +189,61 @@ static ASTNode* parse_unary() {
   return parse_postfix();
 }
 
-static ASTNode* parse_multiplicative() {
+static int binary_op_prec(TokenType type) {
+  switch (type) {
+    case TOK_LOG_OR:
+      return 1;
+    case TOK_LOG_AND:
+      return 2;
+    case TOK_BIT_OR:
+      return 3;
+    case TOK_BIT_XOR:
+      return 4;
+    case TOK_AMP:
+      return 5;
+    case TOK_EQ:
+    case TOK_NEQ:
+      return 6;
+    case TOK_LT:
+    case TOK_GT:
+    case TOK_LE:
+    case TOK_GE:
+      return 7;
+    case TOK_LSHIFT:
+    case TOK_RSHIFT:
+      return 8;
+    case TOK_PLUS:
+    case TOK_MINUS:
+      return 9;
+    case TOK_STAR:
+    case TOK_SLASH:
+      return 10;
+    default:
+      return 0;
+  }
+}
+
+static ASTNode* parse_binary(int min_prec) {
+  compiler_check_stack();
   ASTNode* left = parse_unary();
-  while (check(TOK_STAR) || check(TOK_SLASH)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
+  while (true) {
+    int prec = binary_op_prec(current_token.type);
+    if (prec < min_prec) break;
+    TokenType op = current_token.type;
+    int line = current_token.line;
     advance_token();
-    node->as.binary.right = parse_unary();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_additive() {
-  ASTNode* left = parse_multiplicative();
-  while (check(TOK_PLUS) || check(TOK_MINUS)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
+    ASTNode* right = parse_binary(prec + 1);
+    ASTNode* node = ast_create_node(AST_BINARY_OP, line);
+    node->as.binary.op = op;
     node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_multiplicative();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_shift() {
-  ASTNode* left = parse_additive();
-  while (check(TOK_LSHIFT) || check(TOK_RSHIFT)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_additive();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_relational() {
-  ASTNode* left = parse_shift();
-  while (check(TOK_LT) || check(TOK_GT) || check(TOK_LE) || check(TOK_GE)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_shift();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_equality() {
-  ASTNode* left = parse_relational();
-  while (check(TOK_EQ) || check(TOK_NEQ)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_relational();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_bitwise_and() {
-  ASTNode* left = parse_equality();
-  while (check(TOK_AMP)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_equality();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_bitwise_xor() {
-  ASTNode* left = parse_bitwise_and();
-  while (check(TOK_BIT_XOR)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_bitwise_and();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_bitwise_or() {
-  ASTNode* left = parse_bitwise_xor();
-  while (check(TOK_BIT_OR)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_bitwise_xor();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_logical_and() {
-  ASTNode* left = parse_bitwise_or();
-  while (check(TOK_LOG_AND)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_bitwise_or();
-    left = node;
-  }
-  return left;
-}
-
-static ASTNode* parse_logical_or() {
-  ASTNode* left = parse_logical_and();
-  while (check(TOK_LOG_OR)) {
-    ASTNode* node = ast_create_node(AST_BINARY_OP, current_token.line);
-    node->as.binary.op = current_token.type;
-    node->as.binary.left = left;
-    advance_token();
-    node->as.binary.right = parse_logical_and();
+    node->as.binary.right = right;
     left = node;
   }
   return left;
 }
 
 static ASTNode* parse_assignment() {
-  ASTNode* left = parse_logical_or();
+  ASTNode* left = parse_binary(1);
   if (check(TOK_ASSIGN)) {
     ASTNode* node = ast_create_node(AST_ASSIGN, current_token.line);
     node->as.binary.left = left;
@@ -336,38 +259,38 @@ static ASTNode* parse_expr() {
   return parse_assignment();
 }
 
+static ASTNode* parse_local_var_decl(TypeInfo* t) {
+  ASTNode* decl = ast_create_node(AST_VAR_DECL, current_token.line);
+  decl->as.decl.var_type = t;
+  if (check(TOK_IDENTIFIER)) {
+    decl->as.decl.name = intern_string(current_token.text);
+    advance_token();
+  } else {
+    compiler_error(
+        "Error at line %d: Expected identifier in var decl\n",
+        current_token.line
+    );
+  }
+  if (check(TOK_ASSIGN)) {
+    advance_token();
+    ASTNode* assign = ast_create_node(AST_ASSIGN, current_token.line);
+    ASTNode* var_access = ast_create_node(AST_VAR_ACCESS, current_token.line);
+    var_access->as.var.name = decl->as.decl.name;
+    assign->as.binary.left = var_access;
+    assign->as.binary.right = parse_expr();
+    ast_add_child(decl, assign);
+  }
+  match(TOK_SEMICOLON);
+  return decl;
+}
+
 static ASTNode* parse_block() {
   ASTNode* node = ast_create_node(AST_BLOCK, current_token.line);
   match(TOK_LBRACE);
   while (!check(TOK_RBRACE) && !check(TOK_EOF)) {
     TypeInfo* t = parse_type();
     if (t) {
-      // Var decl
-      ASTNode* decl = ast_create_node(AST_VAR_DECL, current_token.line);
-      decl->as.decl.var_type = t;
-      if (check(TOK_IDENTIFIER)) {
-        decl->as.decl.name = intern_string(current_token.text);
-        advance_token();
-      } else {
-        compiler_error(
-            "Error at line %d: Expected identifier in var decl\n",
-            current_token.line
-        );
-      }
-      if (check(TOK_ASSIGN)) {
-        advance_token();
-        ASTNode* assign = ast_create_node(AST_ASSIGN, current_token.line);
-        ASTNode* var_access =
-            ast_create_node(AST_VAR_ACCESS, current_token.line);
-        var_access->as.var.name = intern_string(decl->as.decl.name);
-        assign->as.binary.left = var_access;
-        assign->as.binary.right = parse_expr();
-        ast_add_child(
-            decl, assign
-        );  // Store assignment in child of var decl for now
-      }
-      match(TOK_SEMICOLON);
-      ast_add_child(node, decl);
+      ast_add_child(node, parse_local_var_decl(t));
     } else {
       ast_add_child(node, parse_statement());
     }
@@ -405,23 +328,7 @@ static ASTNode* parse_statement() {
 
     TypeInfo* init_type = parse_type();
     if (init_type) {
-      // For loop init is a declaration
-      ASTNode* decl = ast_create_node(AST_VAR_DECL, current_token.line);
-      decl->as.decl.var_type = init_type;
-      decl->as.decl.name = intern_string(current_token.text);
-      match(TOK_IDENTIFIER);
-      if (check(TOK_ASSIGN)) {
-        advance_token();
-        ASTNode* assign = ast_create_node(AST_ASSIGN, current_token.line);
-        ASTNode* var_access =
-            ast_create_node(AST_VAR_ACCESS, current_token.line);
-        var_access->as.var.name = intern_string(decl->as.decl.name);
-        assign->as.binary.left = var_access;
-        assign->as.binary.right = parse_expr();
-        ast_add_child(decl, assign);
-      }
-      node->as.loop.init = decl;
-      match(TOK_SEMICOLON);
+      node->as.loop.init = parse_local_var_decl(init_type);
     } else if (!check(TOK_SEMICOLON)) {
       node->as.loop.init = parse_expr();
       match(TOK_SEMICOLON);
