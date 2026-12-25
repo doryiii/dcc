@@ -5,6 +5,11 @@ ASSEMBLER_SRC = src/assembler/dasm.c
 AVR_SRC = src/avr/main.c src/avr/clkctrl.c src/avr/usart.c 
 HEADERS = $(wildcard src/compiler/*.h src/assembler/*.h src/avr/*.h)
 AVR_CFLAGS = -mmcu=avr128db28 -DAVR_TARGET -DF_CPU=24000000U -Wl,--defsym,__flmap=1
+AVRDUDE_FLAGS = -p avr128db28 -c snap_updi -P usb -B 5
+SERIAL_PORT ?= auto
+SERIAL_BAUD ?= 2400
+
+.PHONY: all avr load test_device clean
 
 all: dcc dasm avr test_lexer test_parser test_codegen test_preprocessor test_dasm
 
@@ -38,7 +43,10 @@ test_dasm: tests/test_dasm.c $(ASSEMBLER_SRC) dasm $(HEADERS)
 
 avr: dcc.hex
 load: dcc.hex
-	avrdude -p avr128db28 -c snap_updi -P usb -B 5 -Uflash:w:$^
+	avrdude $(AVRDUDE_FLAGS) -Uflash:w:$^
+
+test_device: dcc dasm dcc.hex
+	python3 tests/device/run.py --port $(SERIAL_PORT) --baud $(SERIAL_BAUD) --avrdude-flags "$(AVRDUDE_FLAGS)"
 
 dcc.hex: dcc.elf
 	avr-objcopy -j .text -j .data -j .rodata -j .bss -O ihex $^ $@
