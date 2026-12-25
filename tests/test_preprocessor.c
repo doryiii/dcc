@@ -67,10 +67,55 @@ int test_preprocessor_nested() {
   return 0;
 }
 
+int test_preprocessor_comments_and_literals() {
+  const char* source =
+      "// #define VAL 999\n"
+      "/* #define VAL 888 */\n"
+      "#define VAL 10 // inline comment must not leak into expansion\n"
+      "#define c 777\n"
+      "#define MAGIC() /* block */ 0xBEEF // trailing\n"
+      "#define WRAP(ch) (ch)\n"
+      "int a = VAL + 5;\n"
+      "uint8_t ch1 = 'c';\n"
+      "uint8_t ch2 = WRAP(')');\n"
+      "uint8_t ch3 = WRAP(',');\n"
+      "const char* s = \"VAL #define VAL 1\";\n"
+      "int m = MAGIC();\n"
+      "int MAGIC = 1;\n";
+
+  char* result = preprocess(source);
+  const char* required[] = {
+      "int a = 10 + 5;",
+      "uint8_t ch1 = 'c';",
+      "uint8_t ch2 = (')');",
+      "uint8_t ch3 = (',');",
+      "const char* s = \"VAL #define VAL 1\";",
+      "int m = 0xBEEF;",
+      "int MAGIC = 1;",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(result, required[i]) == NULL) {
+      fprintf(
+          stderr,
+          "FAIL: test_preprocessor_comments_and_literals: missing '%s' in:\n%s\n",
+          required[i], result
+      );
+      free(result);
+      preprocessor_cleanup();
+      return 1;
+    }
+  }
+  free(result);
+  preprocessor_cleanup();
+  printf("PASS: test_preprocessor_comments_and_literals\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_preprocessor_basic();
   failed += test_preprocessor_arguments();
   failed += test_preprocessor_nested();
+  failed += test_preprocessor_comments_and_literals();
   return failed > 0 ? 1 : 0;
 }

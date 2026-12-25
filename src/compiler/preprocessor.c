@@ -1,6 +1,7 @@
 #include "preprocessor.h"
 
 #include <ctype.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,22 +11,63 @@ typedef struct Macro {
   char* value;
   char** args;
   int num_args;
+  bool is_func;
   struct Macro* next;
 } Macro;
 
+typedef enum {
+  PP_NORMAL = 0,
+  PP_LINE_COMMENT,
+  PP_BLOCK_COMMENT,
+  PP_STRING,
+  PP_CHAR,
+} PpState;
+
 static Macro* macros = NULL;
 static int (*underlying_getchar)(void) = NULL;
+static int raw_pushback = -1;
+
 static char* pending_buf = NULL;
-#define PENDING_BUF_SIZE 256
+static int pending_cap = 0;
 static int pending_pos = 0;
 static int pending_len = 0;
 
-static void add_macro(char* name, char* value, char** args, int num_args) {
+static PpState pp_state = PP_NORMAL;
+static bool pp_escape = false;
+static bool pp_block_star = false;
+static bool at_line_start = true;
+
+#define INITIAL_PENDING_CAP 256
+
+static int raw_getc(void) {
+  if (raw_pushback != -1) {
+    int c = raw_pushback;
+    raw_pushback = -1;
+    return c;
+  }
+  return underlying_getchar ? underlying_getchar() : EOF;
+}
+
+static void raw_ungetc(int c) {
+  if (c != EOF) raw_pushback = c;
+}
+
+static void add_macro(
+    const char* name, const char* value, char** args, int num_args, bool is_func
+) {
   Macro* m = (Macro*)malloc(sizeof(Macro));
+  if (!m) return;
   m->name = strdup(name);
   m->value = strdup(value);
+  if (!m->name || !m->value) {
+    free(m->name);
+    free(m->value);
+    free(m);
+    return;
+  }
   m->args = args;
   m->num_args = num_args;
+  m->is_func = is_func;
   m->next = macros;
   macros = m;
 }
@@ -45,10 +87,11 @@ void preprocessor_cleanup(void) {
   }
   macros = NULL;
 
-  if (pending_buf) {
-    free(pending_buf);
-    pending_buf = NULL;
-  }
+  free(pending_buf);
+  pending_buf = NULL;
+  pending_cap = 0;
+  pending_pos = 0;
+  pending_len = 0;
 }
 
 static Macro* find_macro(const char* name, int length) {
@@ -64,23 +107,55 @@ static Macro* find_macro(const char* name, int length) {
 
 void preprocessor_init(int (*getchar_cb)(void)) {
   underlying_getchar = getchar_cb;
+  raw_pushback = -1;
   if (!pending_buf) {
-    pending_buf = (char*)malloc(PENDING_BUF_SIZE);
+    pending_cap = INITIAL_PENDING_CAP;
+    pending_buf = (char*)malloc(pending_cap);
   }
   pending_pos = 0;
   pending_len = 0;
+  pp_state = PP_NORMAL;
+  pp_escape = false;
+  pp_block_star = false;
+  at_line_start = true;
 }
 
 static void append_n_to_pending(const char* s, int len) {
-  if (pending_buf && len > 0 && pending_len + len < PENDING_BUF_SIZE) {
-    memcpy(pending_buf + pending_len, s, len);
-    pending_len += len;
-    pending_buf[pending_len] = '\0';
+  if (!pending_buf || len <= 0) return;
+  if (pending_len + len + 1 > pending_cap) {
+    int new_cap = pending_cap ? pending_cap : INITIAL_PENDING_CAP;
+    while (pending_len + len + 1 > new_cap) new_cap *= 2;
+    char* grown = (char*)realloc(pending_buf, new_cap);
+    if (!grown) return;
+    pending_buf = grown;
+    pending_cap = new_cap;
   }
+  memcpy(pending_buf + pending_len, s, len);
+  pending_len += len;
+  pending_buf[pending_len] = '\0';
 }
+
+static void append_char_to_pending(char c) { append_n_to_pending(&c, 1); }
 
 static void append_to_pending(const char* s) {
   append_n_to_pending(s, (int)strlen(s));
+}
+
+// Copies a quoted literal ('...' or "...") from *s to pending_buf verbatim so
+// identifiers inside literals are never macro-expanded.
+static const char* copy_quoted_to_pending(const char* s) {
+  char quote = *s++;
+  append_char_to_pending(quote);
+  while (*s) {
+    char c = *s++;
+    append_char_to_pending(c);
+    if (c == '\\' && *s) {
+      append_char_to_pending(*s++);
+    } else if (c == quote) {
+      break;
+    }
+  }
+  return s;
 }
 
 static void append_expanded(const char* s, int depth) {
@@ -89,176 +164,388 @@ static void append_expanded(const char* s, int depth) {
     return;
   }
   while (*s) {
-    if (isalpha((unsigned char)*s) || *s == '_') {
+    if (*s == '"' || *s == '\'') {
+      s = copy_quoted_to_pending(s);
+    } else if (isalpha((unsigned char)*s) || *s == '_') {
       const char* start = s;
       while (isalnum((unsigned char)*s) || *s == '_') s++;
       int len = (int)(s - start);
       Macro* sub = find_macro(start, len);
-      if (sub && sub->num_args == 0) {
+      if (sub && !sub->is_func) {
         append_expanded(sub->value, depth + 1);
       } else {
         append_n_to_pending(start, len);
       }
     } else {
-      append_n_to_pending(s, 1);
-      s++;
+      append_char_to_pending(*s++);
     }
   }
 }
 
-int preprocessor_getchar(void) {
-  if (pending_pos < pending_len) {
-    return (unsigned char)pending_buf[pending_pos++];
-  }
+// Reads a preprocessor directive line (after leading '#'), stripping // and
+// /* */ comments while preserving quoted literals and counting newlines.
+static void handle_directive(void) {
+  int cap = 128;
+  int len = 0;
+  int extra_newlines = 0;
+  char* line = (char*)malloc(cap);
+  if (!line) return;
 
-  pending_pos = 0;
-  pending_len = 0;
-
-  int c = underlying_getchar();
-  if (c == EOF) return EOF;
-
-  if (c == '#') {
-    // Read directive
-    char line[256];
-    int i = 0;
-    while ((c = underlying_getchar()) != '\n' && c != EOF && i < 255) {
-      line[i++] = c;
+  char quote = '\0';
+  bool esc = false;
+  int c;
+  while ((c = raw_getc()) != EOF) {
+    if (quote) {
+      if (c == '\n') {
+        extra_newlines++;
+        break;
+      }
+      if (len + 2 >= cap) {
+        cap *= 2;
+        char* grown = (char*)realloc(line, cap);
+        if (!grown) break;
+        line = grown;
+      }
+      line[len++] = (char)c;
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == quote) {
+        quote = '\0';
+      }
+      continue;
     }
-    line[i] = '\0';
 
-    char* s = line;
-    while (isspace(*s)) s++;
-    if (strncmp(s, "define", 6) == 0) {
-      s += 6;
-      while (isspace(*s)) s++;
-      char* name_start = s;
-      while (isalnum(*s) || *s == '_') s++;
-      int name_len = s - name_start;
+    if (c == '\n') {
+      extra_newlines++;
+      break;
+    }
+    if (c == '"' || c == '\'') {
+      quote = (char)c;
+      if (len + 2 >= cap) {
+        cap *= 2;
+        char* grown = (char*)realloc(line, cap);
+        if (!grown) break;
+        line = grown;
+      }
+      line[len++] = (char)c;
+      continue;
+    }
+    if (c == '/') {
+      int next = raw_getc();
+      if (next == '/') {
+        while ((c = raw_getc()) != '\n' && c != EOF);
+        if (c == '\n') extra_newlines++;
+        break;
+      } else if (next == '*') {
+        // Replace block comment with a single space and consume until */
+        if (len + 2 >= cap) {
+          cap *= 2;
+          char* grown = (char*)realloc(line, cap);
+          if (!grown) break;
+          line = grown;
+        }
+        line[len++] = ' ';
+        int prev = 0;
+        while ((c = raw_getc()) != EOF) {
+          if (c == '\n') extra_newlines++;
+          if (prev == '*' && c == '/') break;
+          prev = c;
+        }
+        continue;
+      } else {
+        raw_ungetc(next);
+      }
+    }
+
+    if (len + 2 >= cap) {
+      cap *= 2;
+      char* grown = (char*)realloc(line, cap);
+      if (!grown) break;
+      line = grown;
+    }
+    line[len++] = (char)c;
+  }
+  line[len] = '\0';
+
+  char* s = line;
+  while (isspace((unsigned char)*s)) s++;
+  if (strncmp(s, "define", 6) == 0 &&
+      (s[6] == '\0' || isspace((unsigned char)s[6]))) {
+    s += 6;
+    while (isspace((unsigned char)*s)) s++;
+    char* name_start = s;
+    while (isalnum((unsigned char)*s) || *s == '_') s++;
+    int name_len = (int)(s - name_start);
+    if (name_len > 0) {
       char* name = strndup(name_start, name_len);
-
       char** args = NULL;
       int num_args = 0;
+      bool is_func = false;
       if (*s == '(') {
+        is_func = true;
         s++;
         while (*s != ')' && *s != '\0') {
-          while (isspace(*s) || *s == ',') s++;
+          while (isspace((unsigned char)*s) || *s == ',') s++;
           char* arg_start = s;
-          while (isalnum(*s) || *s == '_') s++;
-          int arg_len = s - arg_start;
+          while (isalnum((unsigned char)*s) || *s == '_') s++;
+          int arg_len = (int)(s - arg_start);
           if (arg_len > 0) {
-            args = (char**)realloc(args, sizeof(char*) * (num_args + 1));
-            args[num_args++] = strndup(arg_start, arg_len);
+            char** grown =
+                (char**)realloc(args, sizeof(char*) * (num_args + 1));
+            if (grown) {
+              args = grown;
+              args[num_args++] = strndup(arg_start, arg_len);
+            }
           }
-          while (isspace(*s)) s++;
+          while (isspace((unsigned char)*s)) s++;
         }
         if (*s == ')') s++;
       }
 
-      while (isspace(*s)) s++;
-      char* value = strdup(s);
-      add_macro(name, value, args, num_args);
-      free(name);
-      free(value);
-    }
-    return preprocessor_getchar();  // skip the # line
-  }
-
-  if (isalpha(c) || c == '_') {
-    char id[128];
-    int i = 0;
-    id[i++] = c;
-    int next_c;
-
-    while (isalnum(next_c = underlying_getchar()) || next_c == '_') {
-      if (i < 127) id[i++] = next_c;
-    }
-    id[i] = '\0';
-
-    Macro* m = find_macro(id, i);
-    if (m) {
-      if (m->num_args == 0) {
-        append_expanded(m->value, 1);
-        if (next_c != EOF) {
-          char tmp[2] = {(char)next_c, '\0'};
-          append_to_pending(tmp);
-        }
+      while (isspace((unsigned char)*s)) s++;
+      int vlen = (int)strlen(s);
+      while (vlen > 0 && isspace((unsigned char)s[vlen - 1])) {
+        s[--vlen] = '\0';
+      }
+      if (name) {
+        add_macro(name, s, args, num_args, is_func);
+        free(name);
       } else {
-        if (next_c == '(') {
-          char** call_args = NULL;
-          int num_call_args = 0;
-          while ((next_c = underlying_getchar()) != ')' && next_c != EOF) {
-            while (isspace(next_c) || next_c == ',')
-              next_c = underlying_getchar();
-            if (next_c == ')' || next_c == EOF) break;
-
-            char arg[128];
-            int ai = 0;
-            int parens = 0;
-            while (((next_c != ',' && next_c != ')') || parens > 0) &&
-                   next_c != EOF) {
-              if (next_c == '(') parens++;
-              if (next_c == ')') parens--;
-              if (ai < 127) arg[ai++] = next_c;
-              next_c = underlying_getchar();
-            }
-            arg[ai] = '\0';
-            call_args =
-                (char**)realloc(call_args, sizeof(char*) * (num_call_args + 1));
-            call_args[num_call_args++] = strdup(arg);
-            if (next_c == ')') break;
-          }
-
-          char* m_val = m->value;
-          while (*m_val) {
-            if (isalnum(*m_val) || *m_val == '_') {
-              char* v_word_start = m_val;
-              while (isalnum(*m_val) || *m_val == '_') m_val++;
-              int v_word_len = m_val - v_word_start;
-              int replaced = 0;
-              for (int j = 0; j < m->num_args; j++) {
-                if (strlen(m->args[j]) == (size_t)v_word_len &&
-                    strncmp(m->args[j], v_word_start, v_word_len) == 0) {
-                  if (j < num_call_args) append_expanded(call_args[j], 1);
-                  replaced = 1;
-                  break;
-                }
-              }
-              if (!replaced) {
-                Macro* sub = find_macro(v_word_start, v_word_len);
-                if (sub && sub->num_args == 0) {
-                  append_expanded(sub->value, 1);
-                } else {
-                  append_n_to_pending(v_word_start, v_word_len);
-                }
-              }
-            } else {
-              char tmp[2] = {*m_val++, '\0'};
-              append_to_pending(tmp);
-            }
-          }
-          for (int j = 0; j < num_call_args; j++) free(call_args[j]);
-          free(call_args);
-          return preprocessor_getchar();
-        } else {
-          append_to_pending(id);
-          if (next_c != EOF) {
-            char tmp[2] = {(char)next_c, '\0'};
-            append_to_pending(tmp);
-          }
-        }
+        for (int j = 0; j < num_args; j++) free(args[j]);
+        free(args);
       }
-      return preprocessor_getchar();
-    } else {
-      append_to_pending(id);
-      if (next_c != EOF) {
-        char tmp[2] = {(char)next_c, '\0'};
-        append_to_pending(tmp);
-      }
-      return preprocessor_getchar();
     }
   }
 
-  return c;
+  free(line);
+  for (int n = 0; n < extra_newlines; n++) {
+    append_char_to_pending('\n');
+  }
+  at_line_start = true;
+}
+
+int preprocessor_getchar(void) {
+  while (1) {
+    if (pending_pos < pending_len) {
+      return (unsigned char)pending_buf[pending_pos++];
+    }
+
+    pending_pos = 0;
+    pending_len = 0;
+
+    int c = raw_getc();
+    if (c == EOF) return EOF;
+
+    // Pass comments and string/character literals straight through without
+    // triggering '#' directives or macro expansion inside them.
+    if (pp_state == PP_LINE_COMMENT) {
+      if (c == '\n') {
+        pp_state = PP_NORMAL;
+        at_line_start = true;
+      }
+      return c;
+    }
+    if (pp_state == PP_BLOCK_COMMENT) {
+      if (pp_block_star && c == '/') {
+        pp_state = PP_NORMAL;
+        pp_block_star = false;
+      } else {
+        pp_block_star = (c == '*');
+      }
+      if (c == '\n') at_line_start = true;
+      return c;
+    }
+    if (pp_state == PP_STRING || pp_state == PP_CHAR) {
+      char quote = (pp_state == PP_STRING) ? '"' : '\'';
+      if (c == '\n') {
+        pp_state = PP_NORMAL;
+        pp_escape = false;
+        at_line_start = true;
+      } else if (pp_escape) {
+        pp_escape = false;
+      } else if (c == '\\') {
+        pp_escape = true;
+      } else if (c == quote) {
+        pp_state = PP_NORMAL;
+      }
+      return c;
+    }
+
+    // PP_NORMAL
+    if (c == '\n') {
+      at_line_start = true;
+      return c;
+    }
+    if (c == ' ' || c == '\t' || c == '\r') {
+      return c;
+    }
+
+    bool was_line_start = at_line_start;
+    at_line_start = false;
+
+    if (c == '#' && was_line_start) {
+      handle_directive();
+      continue;
+    }
+    if (c == '"') {
+      pp_state = PP_STRING;
+      pp_escape = false;
+      return c;
+    }
+    if (c == '\'') {
+      pp_state = PP_CHAR;
+      pp_escape = false;
+      return c;
+    }
+    if (c == '/') {
+      int next = raw_getc();
+      if (next == '/') {
+        pp_state = PP_LINE_COMMENT;
+        append_char_to_pending('/');
+        return '/';
+      } else if (next == '*') {
+        pp_state = PP_BLOCK_COMMENT;
+        pp_block_star = false;
+        append_char_to_pending('*');
+        return '/';
+      } else {
+        raw_ungetc(next);
+        return '/';
+      }
+    }
+
+    if (isalpha((unsigned char)c) || c == '_') {
+      char id[128];
+      int i = 0;
+      id[i++] = (char)c;
+      int next_c;
+
+      while ((next_c = raw_getc()) != EOF &&
+             (isalnum((unsigned char)next_c) || next_c == '_')) {
+        if (i < 127) id[i++] = (char)next_c;
+      }
+      id[i] = '\0';
+
+      Macro* m = find_macro(id, i);
+      if (!m) {
+        raw_ungetc(next_c);
+        append_to_pending(id);
+        continue;
+      }
+
+      if (!m->is_func) {
+        raw_ungetc(next_c);
+        append_expanded(m->value, 1);
+        continue;
+      }
+
+      // Function-like macro: allow optional whitespace before '('
+      char ws_buf[32];
+      int ws_len = 0;
+      while (next_c == ' ' || next_c == '\t') {
+        if (ws_len < (int)sizeof(ws_buf)) ws_buf[ws_len++] = (char)next_c;
+        next_c = raw_getc();
+      }
+      if (next_c != '(') {
+        raw_ungetc(next_c);
+        append_to_pending(id);
+        append_n_to_pending(ws_buf, ws_len);
+        continue;
+      }
+
+      char** call_args = NULL;
+      int num_call_args = 0;
+      next_c = raw_getc();
+      while (next_c != ')' && next_c != EOF) {
+        while (isspace((unsigned char)next_c)) {
+          if (next_c == '\n') at_line_start = true;
+          next_c = raw_getc();
+        }
+        if (next_c == ')' || next_c == EOF) break;
+
+        char arg[128];
+        int ai = 0;
+        int parens = 0;
+        char arg_quote = '\0';
+        bool arg_esc = false;
+        while (next_c != EOF) {
+          if (arg_quote) {
+            if (arg_esc) {
+              arg_esc = false;
+            } else if (next_c == '\\') {
+              arg_esc = true;
+            } else if (next_c == arg_quote) {
+              arg_quote = '\0';
+            }
+          } else {
+            if ((next_c == ',' || next_c == ')') && parens == 0) break;
+            if (next_c == '"' || next_c == '\'') {
+              arg_quote = (char)next_c;
+            } else if (next_c == '(') {
+              parens++;
+            } else if (next_c == ')') {
+              parens--;
+            }
+          }
+          if (ai < 127) arg[ai++] = (char)next_c;
+          next_c = raw_getc();
+        }
+        while (ai > 0 && isspace((unsigned char)arg[ai - 1])) ai--;
+        arg[ai] = '\0';
+
+        char** grown =
+            (char**)realloc(call_args, sizeof(char*) * (num_call_args + 1));
+        if (grown) {
+          call_args = grown;
+          call_args[num_call_args++] = strdup(arg);
+        }
+        if (next_c == ',') {
+          next_c = raw_getc();
+        } else if (next_c == ')') {
+          break;
+        }
+      }
+
+      const char* m_val = m->value;
+      while (*m_val) {
+        if (*m_val == '"' || *m_val == '\'') {
+          m_val = copy_quoted_to_pending(m_val);
+        } else if (isalpha((unsigned char)*m_val) || *m_val == '_') {
+          const char* v_word_start = m_val;
+          while (isalnum((unsigned char)*m_val) || *m_val == '_') m_val++;
+          int v_word_len = (int)(m_val - v_word_start);
+          bool replaced = false;
+          for (int j = 0; j < m->num_args; j++) {
+            if (strlen(m->args[j]) == (size_t)v_word_len &&
+                strncmp(m->args[j], v_word_start, v_word_len) == 0) {
+              if (j < num_call_args && call_args[j]) {
+                append_expanded(call_args[j], 1);
+              }
+              replaced = true;
+              break;
+            }
+          }
+          if (!replaced) {
+            Macro* sub = find_macro(v_word_start, v_word_len);
+            if (sub && !sub->is_func) {
+              append_expanded(sub->value, 1);
+            } else {
+              append_n_to_pending(v_word_start, v_word_len);
+            }
+          }
+        } else {
+          append_char_to_pending(*m_val++);
+        }
+      }
+      for (int j = 0; j < num_call_args; j++) free(call_args[j]);
+      free(call_args);
+      continue;
+    }
+
+    return c;
+  }
 }
 
 static const char* global_src_ptr;
@@ -270,16 +557,19 @@ char* preprocess(const char* source) {
   global_src_ptr = source;
   preprocessor_init(string_getchar);
 
-  int capacity = strlen(source) * 2 + 1024;
-  char* result = malloc(capacity);
+  int capacity = (int)strlen(source) * 2 + 1024;
+  char* result = (char*)malloc(capacity);
+  if (!result) return NULL;
   int i = 0;
   int c;
   while ((c = preprocessor_getchar()) != EOF) {
     if (i + 1 >= capacity) {
       capacity *= 2;
-      result = realloc(result, capacity);
+      char* grown = (char*)realloc(result, capacity);
+      if (!grown) break;
+      result = grown;
     }
-    result[i++] = c;
+    result[i++] = (char)c;
   }
   result[i] = '\0';
   return result;
