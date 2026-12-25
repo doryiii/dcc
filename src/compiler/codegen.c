@@ -75,6 +75,8 @@ __attribute__((format(printf, 1, 2))) static void emit_fmt(
 
 #define EMIT(...) emit_fmt(__VA_ARGS__)
 
+static int get_type_size(TypeInfo* t, uint16_t line);
+
 static void visit_struct_decl(ASTNode* node) {
   StructDef* sd = (StructDef*)calloc(1, sizeof(StructDef));
   sd->name = intern_string(node->as.decl.name);
@@ -87,12 +89,10 @@ static void visit_struct_decl(ASTNode* node) {
     m->offset = offset;
     m->type = ast_clone_type(mem_node->as.decl.var_type);
 
-    int element_size = 1;
-    if (m->type && (m->type->base == TYPE_UINT16 || m->type->base == TYPE_INT ||
-                    m->type->base == TYPE_POINTER))
-      element_size = 2;
-
-    offset += element_size * mem_node->as.decl.array_size;
+    int member_size = get_type_size(m->type, mem_node->line);
+    offset += member_size * (mem_node->as.decl.array_size > 0
+                                 ? mem_node->as.decl.array_size
+                                 : 1);
     if (offset > 16384) {
       compiler_error(
           "Codegen error at line %d: struct '%s' too large\n", node->line,
@@ -193,6 +193,8 @@ static int get_type_size(TypeInfo* t, uint16_t line) {
     case TYPE_UINT16:
     case TYPE_POINTER:
       return 2;
+    case TYPE_ARRAY:
+      return get_type_size(t->ptr_to, line) * t->array_len;
     case TYPE_STRUCT: {
       StructDef* sd = find_struct(t->struct_name);
       if (!sd) {
@@ -412,12 +414,33 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
 }
 
 static bool is_unsigned_expr(ASTNode* node);
+static TypeInfo* get_expr_type(ASTNode* node);
+
+static bool is_ptr_like(TypeInfo* t) {
+  return t && (t->base == TYPE_POINTER || t->base == TYPE_ARRAY);
+}
+
+static int get_pointee_stride(TypeInfo* t, uint16_t line) {
+  if (!t || !t->ptr_to || t->ptr_to->base == TYPE_VOID) {
+    compiler_error(
+        "Codegen error at line %d: pointer arithmetic on void*\n", line
+    );
+  }
+  return get_type_size(t->ptr_to, line);
+}
 
 static int16_t eval_const_expr(ASTNode* expr) {
   if (!expr) return 0;
   switch (expr->type) {
     case AST_NUMBER:
       return (int16_t)(uint16_t)expr->as.number.int_val;
+    case AST_VAR_ACCESS: {
+      Symbol* g = find_global(expr->as.var.name);
+      if (g && g->type && g->type->base == TYPE_ARRAY) {
+        return (int16_t)(uint16_t)g->offset;
+      }
+      break;
+    }
     case AST_CAST: {
       uint16_t v = (uint16_t)eval_const_expr(expr->as.single_expr.expr);
       TypeInfo* ct = expr->as.single_expr.var_type;
@@ -431,10 +454,15 @@ static int16_t eval_const_expr(ASTNode* expr) {
       if (expr->as.single_expr.op == TOK_NOT) {
         return eval_const_expr(expr->as.single_expr.expr) == 0 ? 1 : 0;
       }
-      if (expr->as.single_expr.op == TOK_AMP &&
-          expr->as.single_expr.expr->type == AST_VAR_ACCESS) {
-        Symbol* g = find_global(expr->as.single_expr.expr->as.var.name);
-        if (g) return (int16_t)(uint16_t)g->offset;
+      if (expr->as.single_expr.op == TOK_AMP) {
+        ASTNode* sub = expr->as.single_expr.expr;
+        if (sub->type == AST_VAR_ACCESS) {
+          Symbol* g = find_global(sub->as.var.name);
+          if (g) return (int16_t)(uint16_t)g->offset;
+        } else if (sub->type == AST_UNARY_OP &&
+                   sub->as.single_expr.op == TOK_STAR) {
+          return eval_const_expr(sub->as.single_expr.expr);
+        }
       }
       break;
     case AST_BINARY_OP: {
@@ -442,12 +470,25 @@ static int16_t eval_const_expr(ASTNode* expr) {
       int16_t r = eval_const_expr(expr->as.binary.right);
       uint16_t ul = (uint16_t)l;
       uint16_t ur = (uint16_t)r;
+      TypeInfo* lt = get_expr_type(expr->as.binary.left);
+      TypeInfo* rt = get_expr_type(expr->as.binary.right);
       bool unsig = is_unsigned_expr(expr->as.binary.left) ||
                    is_unsigned_expr(expr->as.binary.right);
       switch (expr->as.binary.op) {
         case TOK_PLUS:
+          if (is_ptr_like(lt) && !is_ptr_like(rt)) {
+            ur *= (uint16_t)get_pointee_stride(lt, expr->line);
+          } else if (!is_ptr_like(lt) && is_ptr_like(rt)) {
+            ul *= (uint16_t)get_pointee_stride(rt, expr->line);
+          }
           return (int16_t)(ul + ur);
         case TOK_MINUS:
+          if (is_ptr_like(lt) && !is_ptr_like(rt)) {
+            ur *= (uint16_t)get_pointee_stride(lt, expr->line);
+          } else if (is_ptr_like(lt) && is_ptr_like(rt)) {
+            int stride = get_pointee_stride(lt, expr->line);
+            return (int16_t)((int16_t)(ul - ur) / stride);
+          }
           return (int16_t)(ul - ur);
         case TOK_STAR:
           return (int16_t)(ul * ur);
@@ -494,6 +535,21 @@ static int16_t eval_const_expr(ASTNode* expr) {
   );
 }
 
+static void append_global_init(uint16_t addr, uint16_t val, int elem_size) {
+  if ((elem_size == 1 && (val & 0xFF) == 0) || (elem_size == 2 && val == 0)) {
+    return;
+  }
+  GlobalInit* gi = (GlobalInit*)malloc(sizeof(GlobalInit));
+  if (!gi) compiler_error("Error: Out of memory\n");
+  gi->addr = addr;
+  gi->value = val;
+  gi->size = (uint8_t)elem_size;
+  gi->next = NULL;
+  GlobalInit** tail = &state.global_inits;
+  while (*tail) tail = &(*tail)->next;
+  *tail = gi;
+}
+
 static void visit_global_var_decl(ASTNode* node) {
   if (find_global(node->as.decl.name)) {
     compiler_error(
@@ -523,24 +579,40 @@ static void visit_global_var_decl(ASTNode* node) {
   EMIT("%s = 0x%04X\n", g->name, addr);
 
   if (node->first_child) {
-    if (node->as.decl.var_type && node->as.decl.var_type->base == TYPE_STRUCT) {
+    TypeInfo* vt = node->as.decl.var_type;
+    if (vt && vt->base == TYPE_ARRAY) {
+      if (vt->ptr_to && vt->ptr_to->base == TYPE_STRUCT) {
+        compiler_error(
+            "Codegen error at line %d: struct array initializers not "
+            "supported\n",
+            node->line
+        );
+      }
+      int elem_size = get_type_size(vt->ptr_to, node->line);
+      int idx = 0;
+      for (ASTNode* it = node->first_child; it != NULL; it = it->next_sibling) {
+        if (idx >= vt->array_len) {
+          compiler_error(
+              "Codegen error at line %d: excess elements in array "
+              "initializer\n",
+              node->line
+          );
+        }
+        uint16_t val = (uint16_t)eval_const_expr(it);
+        append_global_init(
+            (uint16_t)(addr + idx * elem_size), val, elem_size
+        );
+        idx++;
+      }
+    } else if (vt && vt->base == TYPE_STRUCT) {
       compiler_error(
           "Codegen error at line %d: struct global initializers not "
           "supported\n",
           node->line
       );
-    }
-    uint16_t val = (uint16_t)eval_const_expr(node->first_child);
-    if ((size == 1 && (val & 0xFF) != 0) || (size == 2 && val != 0)) {
-      GlobalInit* gi = (GlobalInit*)malloc(sizeof(GlobalInit));
-      if (!gi) compiler_error("Error: Out of memory\n");
-      gi->addr = addr;
-      gi->value = val;
-      gi->size = (uint8_t)size;
-      gi->next = NULL;
-      GlobalInit** tail = &state.global_inits;
-      while (*tail) tail = &(*tail)->next;
-      *tail = gi;
+    } else {
+      uint16_t val = (uint16_t)eval_const_expr(node->first_child);
+      append_global_init(addr, val, size);
     }
   }
 }
@@ -564,6 +636,11 @@ static void visit_var_decl(ASTNode* node) {
 static void visit_var_access(ASTNode* node) {
   Symbol* s = find_symbol(node->as.var.name);
   if (s) {
+    if (s->type && s->type->base == TYPE_ARRAY) {
+      EMIT("    movw r24, r28\n");
+      emit_add_word_reg(24, s->offset);
+      return;
+    }
     int size = get_type_size(s->type, node->line);
     if (s->offset + size - 1 <= 63) {
       if (size == 1) {
@@ -595,6 +672,11 @@ static void visit_var_access(ASTNode* node) {
     );
   }
 
+  if (g->type && g->type->base == TYPE_ARRAY) {
+    EMIT("    ldi r24, 0x%02X\n", g->offset & 0xFF);
+    EMIT("    ldi r25, 0x%02X\n", (g->offset >> 8) & 0xFF);
+    return;
+  }
   int size = get_type_size(g->type, node->line);
   if (size == 1) {
     EMIT("    lds r24, 0x%04X\n", g->offset);
@@ -635,7 +717,9 @@ static TypeInfo* get_expr_type(ASTNode* node) {
     case AST_UNARY_OP:
       if (node->as.single_expr.op == TOK_STAR) {
         TypeInfo* t = get_expr_type(node->as.single_expr.expr);
-        if (t && t->base == TYPE_POINTER) return t->ptr_to;
+        if (t && (t->base == TYPE_POINTER || t->base == TYPE_ARRAY)) {
+          return t->ptr_to;
+        }
         if (t && t->base == TYPE_STRUCT)
           return t;  // Lenient handling for the user's specific syntax
       }
@@ -644,6 +728,19 @@ static TypeInfo* get_expr_type(ASTNode* node) {
         return get_expr_type(node->as.single_expr.expr);
       }
       break;
+    case AST_BINARY_OP: {
+      TypeInfo* lt = get_expr_type(node->as.binary.left);
+      TypeInfo* rt = get_expr_type(node->as.binary.right);
+      if (node->as.binary.op == TOK_PLUS) {
+        if (is_ptr_like(lt)) return lt;
+        if (is_ptr_like(rt)) return rt;
+      } else if (node->as.binary.op == TOK_MINUS) {
+        if (is_ptr_like(lt) && !is_ptr_like(rt)) return lt;
+      }
+      break;
+    }
+    case AST_ASSIGN:
+      return get_expr_type(node->as.binary.left);
     default:
       break;
   }
@@ -655,8 +752,9 @@ static bool is_unsigned_expr(ASTNode* node) {
   TypeInfo* t = get_expr_type(node);
   if (t) {
     // uint8_t (0..255) promotes to signed 16-bit int in C; uint16_t and
-    // pointers require unsigned 16-bit comparisons.
-    return t->base == TYPE_UINT16 || t->base == TYPE_POINTER;
+    // pointers/arrays require unsigned 16-bit comparisons.
+    return t->base == TYPE_UINT16 || t->base == TYPE_POINTER ||
+           t->base == TYPE_ARRAY;
   }
   switch (node->type) {
     case AST_NUMBER:
@@ -670,6 +768,11 @@ static bool is_unsigned_expr(ASTNode* node) {
       }
       return false;
     case AST_BINARY_OP:
+      if (node->as.binary.op == TOK_MINUS &&
+          is_ptr_like(get_expr_type(node->as.binary.left)) &&
+          is_ptr_like(get_expr_type(node->as.binary.right))) {
+        return false;  // ptr - ptr is signed ptrdiff_t
+      }
       switch (node->as.binary.op) {
         case TOK_PLUS:
         case TOK_MINUS:
@@ -763,6 +866,11 @@ static void visit_assign(ASTNode* node) {
         "Codegen error at line %d: cannot dereference void*\n", node->line
     );
   }
+  if (t && t->base == TYPE_ARRAY) {
+    compiler_error(
+        "Codegen error at line %d: array type is not assignable\n", node->line
+    );
+  }
   int size = 1;
   if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
             t->base == TYPE_POINTER))
@@ -806,6 +914,12 @@ static void visit_unary_op(ASTNode* node) {
   ) {
     visit_lvalue(node->as.single_expr.expr);  // address in Z
     TypeInfo* t = get_expr_type(node->as.single_expr.expr);
+    if (t && t->base == TYPE_ARRAY) {
+      compiler_error(
+          "Codegen error at line %d: cannot increment/decrement array\n",
+          node->line
+      );
+    }
     int size = 1;
     if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
               t->base == TYPE_POINTER))
@@ -820,13 +934,14 @@ static void visit_unary_op(ASTNode* node) {
       EMIT("    st Z, r24\n");
       EMIT("    clr r25\n");
     } else {
+      int step = (t && t->base == TYPE_POINTER)
+                     ? get_pointee_stride(t, node->line)
+                     : 1;
       EMIT("    ld r24, Z\n");
       EMIT("    ldd r25, Z+1\n");
-      if (node->as.single_expr.op == TOK_INC) {
-        EMIT("    adiw r24, 1\n");
-      } else {
-        EMIT("    sbiw r24, 1\n");
-      }
+      emit_add_word_reg(
+          24, node->as.single_expr.op == TOK_INC ? step : -step
+      );
       EMIT("    st Z, r24\n");
       EMIT("    std Z+1, r25\n");
     }
@@ -918,6 +1033,32 @@ static void visit_for(ASTNode* node) {
   EMIT(".L%d:\n", l_end);
 }
 
+static void emit_scale_reg_pair(int reg_lo, int stride) {
+  if (stride <= 1) return;
+  if (stride == 2) {
+    EMIT("    lsl r%d\n", reg_lo);
+    EMIT("    rol r%d\n", reg_lo + 1);
+    return;
+  }
+  if (stride == 4) {
+    EMIT("    lsl r%d\n", reg_lo);
+    EMIT("    rol r%d\n", reg_lo + 1);
+    EMIT("    lsl r%d\n", reg_lo);
+    EMIT("    rol r%d\n", reg_lo + 1);
+    return;
+  }
+  EMIT("    ldi r20, 0x%02X\n", stride & 0xFF);
+  EMIT("    ldi r21, 0x%02X\n", (stride >> 8) & 0xFF);
+  EMIT("    mul r%d, r20\n", reg_lo);
+  EMIT("    movw r18, r0\n");
+  EMIT("    mul r%d, r21\n", reg_lo);
+  EMIT("    add r19, r0\n");
+  EMIT("    mul r%d, r20\n", reg_lo + 1);
+  EMIT("    add r19, r0\n");
+  EMIT("    movw r%d, r18\n", reg_lo);
+  EMIT("    clr r1\n");
+}
+
 static void visit_binary_op(ASTNode* node) {
   if (node->as.binary.op == TOK_LOG_AND) {
     int l_false = next_label();
@@ -968,14 +1109,57 @@ static void visit_binary_op(ASTNode* node) {
   EMIT("    pop r22\n");  // Right low
 
   switch (node->as.binary.op) {
-    case TOK_PLUS:
+    case TOK_PLUS: {
+      TypeInfo* lt = get_expr_type(node->as.binary.left);
+      TypeInfo* rt = get_expr_type(node->as.binary.right);
+      if (is_ptr_like(lt) && is_ptr_like(rt)) {
+        compiler_error(
+            "Codegen error at line %d: cannot add two pointers\n", node->line
+        );
+      }
+      if (is_ptr_like(lt)) {
+        emit_scale_reg_pair(22, get_pointee_stride(lt, node->line));
+      } else if (is_ptr_like(rt)) {
+        emit_scale_reg_pair(24, get_pointee_stride(rt, node->line));
+      }
       EMIT("    add r24, r22\n");
       EMIT("    adc r25, r23\n");
       break;
-    case TOK_MINUS:
-      EMIT("    sub r24, r22\n");
-      EMIT("    sbc r25, r23\n");
+    }
+    case TOK_MINUS: {
+      TypeInfo* lt = get_expr_type(node->as.binary.left);
+      TypeInfo* rt = get_expr_type(node->as.binary.right);
+      if (!is_ptr_like(lt) && is_ptr_like(rt)) {
+        compiler_error(
+            "Codegen error at line %d: cannot subtract pointer from integer\n",
+            node->line
+        );
+      }
+      if (is_ptr_like(lt) && !is_ptr_like(rt)) {
+        emit_scale_reg_pair(22, get_pointee_stride(lt, node->line));
+        EMIT("    sub r24, r22\n");
+        EMIT("    sbc r25, r23\n");
+      } else if (is_ptr_like(lt) && is_ptr_like(rt)) {
+        int stride = get_pointee_stride(lt, node->line);
+        if ((stride & (stride - 1)) != 0) {
+          compiler_error(
+              "Codegen error at line %d: pointer subtraction for size %d "
+              "requires division\n",
+              node->line, stride
+          );
+        }
+        EMIT("    sub r24, r22\n");
+        EMIT("    sbc r25, r23\n");
+        for (int s = stride; s > 1; s >>= 1) {
+          EMIT("    asr r25\n");
+          EMIT("    ror r24\n");
+        }
+      } else {
+        EMIT("    sub r24, r22\n");
+        EMIT("    sbc r25, r23\n");
+      }
       break;
+    }
     case TOK_STAR:
       EMIT("    mul r24, r22\n");
       EMIT("    movw r18, r0\n");
@@ -1157,6 +1341,10 @@ static void visit(ASTNode* node) {
     case AST_MEMBER_ACCESS: {
       visit_lvalue(node);
       TypeInfo* t = get_expr_type(node);
+      if (t && t->base == TYPE_ARRAY) {
+        EMIT("    movw r24, r30\n");
+        break;
+      }
       int size = 1;
       if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
                 t->base == TYPE_POINTER))

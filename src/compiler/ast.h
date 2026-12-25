@@ -10,13 +10,15 @@ typedef enum {
   TYPE_UINT8,
   TYPE_UINT16,
   TYPE_STRUCT,
-  TYPE_POINTER
+  TYPE_POINTER,
+  TYPE_ARRAY
 } BaseType;
 
 typedef struct TypeInfo {
   BaseType base;
   char* struct_name;        // if base == TYPE_STRUCT
-  struct TypeInfo* ptr_to;  // if base == TYPE_POINTER
+  struct TypeInfo* ptr_to;  // pointee/element if TYPE_POINTER or TYPE_ARRAY
+  int array_len;            // element count if base == TYPE_ARRAY
 } TypeInfo;
 
 typedef enum : uint8_t {

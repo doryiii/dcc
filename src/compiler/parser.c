@@ -120,6 +120,19 @@ static ASTNode* parse_postfix_tail(ASTNode* node) {
         );
       }
       node = access;
+    } else if (check(TOK_LBRACKET)) {
+      int line = current_token.line;
+      advance_token();
+      ASTNode* idx = parse_expr();
+      match(TOK_RBRACKET);
+      ASTNode* add = ast_create_node(AST_BINARY_OP, line);
+      add->as.binary.op = TOK_PLUS;
+      add->as.binary.left = node;
+      add->as.binary.right = idx;
+      ASTNode* deref = ast_create_node(AST_UNARY_OP, line);
+      deref->as.single_expr.op = TOK_STAR;
+      deref->as.single_expr.expr = add;
+      node = deref;
     } else if (check(TOK_INC) || check(TOK_DEC)) {
       ASTNode* post = ast_create_node(AST_UNARY_OP, current_token.line);
       post->as.single_expr.op = current_token.type;
@@ -259,9 +272,29 @@ static ASTNode* parse_expr() {
   return parse_assignment();
 }
 
+static TypeInfo* parse_optional_array_suffix(TypeInfo* elem_type) {
+  if (!check(TOK_LBRACKET)) return elem_type;
+  int line = current_token.line;
+  advance_token();
+  if (elem_type->base == TYPE_VOID) {
+    compiler_error(
+        "Error at line %d: array element cannot have type void\n", line
+    );
+  }
+  if (!check(TOK_NUMBER) || current_token.int_val <= 0) {
+    compiler_error("Error at line %d: expected positive array size\n", line);
+  }
+  int len = current_token.int_val;
+  advance_token();
+  match(TOK_RBRACKET);
+  TypeInfo* arr = ast_create_type(TYPE_ARRAY);
+  arr->ptr_to = elem_type;
+  arr->array_len = len;
+  return arr;
+}
+
 static ASTNode* parse_local_var_decl(TypeInfo* t) {
   ASTNode* decl = ast_create_node(AST_VAR_DECL, current_token.line);
-  decl->as.decl.var_type = t;
   if (check(TOK_IDENTIFIER)) {
     decl->as.decl.name = intern_string(current_token.text);
     advance_token();
@@ -271,7 +304,15 @@ static ASTNode* parse_local_var_decl(TypeInfo* t) {
         current_token.line
     );
   }
+  t = parse_optional_array_suffix(t);
+  decl->as.decl.var_type = t;
   if (check(TOK_ASSIGN)) {
+    if (t->base == TYPE_ARRAY) {
+      compiler_error(
+          "Error at line %d: local array initializers not supported\n",
+          current_token.line
+      );
+    }
     advance_token();
     ASTNode* assign = ast_create_node(AST_ASSIGN, current_token.line);
     ASTNode* var_access = ast_create_node(AST_VAR_ACCESS, current_token.line);
@@ -417,7 +458,6 @@ static ASTNode* parse_declaration() {
         );
       }
       ASTNode* mem = ast_create_node(AST_VAR_DECL, current_token.line);
-      mem->as.decl.var_type = mem_type;
       if (check(TOK_IDENTIFIER)) {
         mem->as.decl.name = intern_string(current_token.text);
         advance_token();
@@ -427,17 +467,8 @@ static ASTNode* parse_declaration() {
             current_token.line
         );
       }
-
-      if (check(TOK_LBRACKET)) {
-        advance_token();
-        if (check(TOK_NUMBER)) {
-          mem->as.decl.array_size = current_token.int_val;
-          advance_token();
-        }
-        match(TOK_RBRACKET);
-      } else {
-        mem->as.decl.array_size = 1;
-      }
+      mem->as.decl.var_type = parse_optional_array_suffix(mem_type);
+      mem->as.decl.array_size = 1;
 
       match(TOK_SEMICOLON);
       ast_add_child(node, mem);
@@ -486,6 +517,15 @@ static ASTNode* parse_declaration() {
               "Error at line %d: expected parameter name\n", current_token.line
           );
         }
+        // In C, array parameters `T a[]` / `T a[N]` decay to `T* a`.
+        if (check(TOK_LBRACKET)) {
+          advance_token();
+          if (check(TOK_NUMBER)) advance_token();
+          match(TOK_RBRACKET);
+          TypeInfo* ptr = ast_create_type(TYPE_POINTER);
+          ptr->ptr_to = ptype;
+          pdecl->as.decl.var_type = ptr;
+        }
         ast_add_child(node, pdecl);
         if (check(TOK_COMMA)) {
           advance_token();
@@ -499,11 +539,37 @@ static ASTNode* parse_declaration() {
     } else {
       // Global Var
       ASTNode* node = ast_create_node(AST_VAR_DECL, current_token.line);
+      type = parse_optional_array_suffix(type);
       node->as.decl.var_type = type;
       node->as.decl.name = name;
       if (check(TOK_ASSIGN)) {
         advance_token();
-        ast_add_child(node, parse_expr());
+        if (check(TOK_LBRACE)) {
+          if (type->base != TYPE_ARRAY) {
+            compiler_error(
+                "Error at line %d: braced initializer requires array type\n",
+                current_token.line
+            );
+          }
+          advance_token();
+          while (!check(TOK_RBRACE) && !check(TOK_EOF)) {
+            ast_add_child(node, parse_expr());
+            if (check(TOK_COMMA)) {
+              advance_token();
+            } else {
+              break;
+            }
+          }
+          match(TOK_RBRACE);
+        } else {
+          if (type->base == TYPE_ARRAY) {
+            compiler_error(
+                "Error at line %d: array initializer must use '{...}'\n",
+                current_token.line
+            );
+          }
+          ast_add_child(node, parse_expr());
+        }
       }
       match(TOK_SEMICOLON);
       return node;

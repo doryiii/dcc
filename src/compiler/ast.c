@@ -102,6 +102,7 @@ TypeInfo* ast_clone_type(TypeInfo* type) {
   if (!type) return NULL;
   TypeInfo* clone = ast_create_type(type->base);
   clone->struct_name = type->struct_name;
+  clone->array_len = type->array_len;
   clone->ptr_to = ast_clone_type(type->ptr_to);
   return clone;
 }
@@ -197,6 +198,8 @@ static const char* type_to_string(TypeInfo* t) {
       return t->struct_name ? t->struct_name : "struct";
     case TYPE_POINTER:
       return "pointer";
+    case TYPE_ARRAY:
+      return "array";
   }
   return "unknown";
 }

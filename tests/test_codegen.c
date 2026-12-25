@@ -648,6 +648,71 @@ int test_codegen_large_offsets() {
   return 0;
 }
 
+int test_codegen_arrays_and_ptr_arith() {
+  const char* source =
+      "struct Pair { uint8_t a; uint16_t b; };\n"
+      "int g_arr[4] = {10, 20, 0, 40};\n"
+      "int* g_p = &g_arr[2];\n"
+      "int sum_arr(int arr[], int n) {\n"
+      "  return arr[n];\n"
+      "}\n"
+      "int main(void) {\n"
+      "  int loc[3];\n"
+      "  struct Pair pairs[2];\n"
+      "  int* p = loc;\n"
+      "  p++;\n"
+      "  loc[2] = 0x1234;\n"
+      "  pairs[1].b = 0x5678;\n"
+      "  return sum_arr(g_arr, p - loc);\n"
+      "}\n";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  // Verify:
+  // - g_arr occupies 8 bytes (0x4000..0x4007), g_p at 0x4008 initialized to
+  //   &g_arr[2] = 0x4004
+  // - 2-byte pointer scaling uses lsl r22; rol r23
+  // - p++ on int* steps by 2 (adiw r24, 2)
+  // - 3-byte struct Pair scaling uses ldi r20, 0x03 ... mul
+  // - p - loc divides byte diff by 2 (asr r25; ror r24)
+  const char* required[] = {
+      "g_arr = 0x4000",
+      "g_p = 0x4008",
+      "__bss_end = 0x400A",
+      "    ldi r24, 0x04\n    sts 0x4008, r24\n    ldi r24, 0x40\n"
+      "    sts 0x4009, r24\n",
+      "    lsl r22\n    rol r23\n    add r24, r22\n    adc r25, r23\n",
+      "    adiw r24, 2\n",
+      "    ldi r20, 0x03\n    ldi r21, 0x00\n    mul r22, r20\n",
+      "    sub r24, r22\n    sbc r25, r23\n    asr r25\n    ror r24\n",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(
+          stderr,
+          "FAIL: test_codegen_arrays_and_ptr_arith: missing '%s' in:\n%s\n",
+          required[i], buffer
+      );
+      ast_free_node(ast);
+      return 1;
+    }
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_arrays_and_ptr_arith\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -664,5 +729,6 @@ int main() {
   failed += test_codegen_uint8_exprs();
   failed += test_codegen_void_ptr_param();
   failed += test_codegen_large_offsets();
+  failed += test_codegen_arrays_and_ptr_arith();
   return failed > 0 ? 1 : 0;
 }

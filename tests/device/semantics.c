@@ -37,6 +37,11 @@ struct PORT_struct {
 #define PP_WRAP(ch) (ch)
 #define a 999
 
+struct Pair {
+  uint8_t tag;
+  uint16_t val;
+};
+
 struct Big {
   uint8_t head;
   uint8_t pad[70];
@@ -46,6 +51,8 @@ struct Big {
 };
 
 uint8_t g_u8 = 200;
+int g_nums[4] = {100, 200, 0, 400};
+int* g_p1 = &g_nums[1];
 struct Big g_big;
 uint8_t fails = 0;
 
@@ -138,6 +145,70 @@ void test_preprocessor(void) {
   check('m', PP_WRAP(')') == 41 && PP_WRAP(',') == 44, PP_WRAP(')'));
 }
 
+uint16_t sum_u16(uint16_t arr[], uint8_t n) {
+  uint16_t s = 0;
+  for (uint8_t i = 0; i < n; i++) {
+    s = s + arr[i];
+  }
+  return s;
+}
+
+void test_arrays_and_ptrs(void) {
+  uint16_t loc[4];
+  struct Pair items[3];
+  uint8_t ring[8];
+  int* p = g_p1;
+  struct Pair* sp = items;
+  uint8_t head = 6;
+
+  check(
+      'n',
+      g_nums[0] == 100 && g_nums[2] == 0 && g_nums[3] == 400 && *g_p1 == 200,
+      *g_p1
+  );
+  p++;
+  p++;
+  check(
+      'o',
+      *p == 400 && *(p - 3) == 100 && *(2 + g_nums) == 0 &&
+          (p - g_nums) == 3,
+      *p
+  );
+
+  loc[0] = 1000;
+  loc[1] = 2000;
+  loc[2] = 3000;
+  loc[3] = 400;
+  loc[3]++;
+  check('p', sum_u16(loc, 4) == 6401, sum_u16(loc, 4));
+
+  g_big.pad[0] = 0x11;
+  g_big.pad[69] = 0x99;
+  check(
+      'q',
+      g_big.pad[0] == 0x11 && g_big.pad[69] == 0x99,
+      g_big.pad[69]
+  );
+
+  items[0].tag = 1;
+  items[0].val = 0x1111;
+  items[2].tag = 9;
+  items[2].val = 0x4321;
+  sp++;
+  sp++;
+  check('r', (*sp).tag == 9 && (*sp).val == 0x4321, (*sp).val);
+
+  for (uint8_t k = 0; k < 4; k++) {
+    ring[head] = 10 + k;
+    head = (head + 1) & 7;
+  }
+  check(
+      's',
+      ring[6] == 10 && ring[7] == 11 && ring[0] == 12 && ring[1] == 13,
+      ring[1]
+  );
+}
+
 int main(void) {
   uinit();
   uputc('\r');
@@ -146,6 +217,7 @@ int main(void) {
   test_casts_and_u8();
   test_large_offsets();
   test_preprocessor();
+  test_arrays_and_ptrs();
   uputc(']');
   if (fails == 0) {
     uputc('O');
