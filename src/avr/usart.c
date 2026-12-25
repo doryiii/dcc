@@ -88,9 +88,21 @@ void usart_console_init(uint8_t n, uint32_t baud) {
 void usart_init(uint8_t n, uint32_t baud) {
   if (n >= 3) return;
   if (!usart_states[n]) {
-    usart_states[n] = (usart_state_t*)calloc(1, sizeof(usart_state_t));
-    usart_states[n]->rx_buf = (uint8_t*)malloc(USART_RX_BUFSIZE);
-    usart_states[n]->tx_buf = (uint8_t*)malloc(USART_TX_BUFSIZE);
+    // Build fully before publishing: ISRs and the NULL checks in the public
+    // API treat usart_states[n] != NULL as "ready". NULL is VPORTA on AVR Dx,
+    // so an unchecked failed allocation would scribble over I/O registers.
+    usart_state_t* st = (usart_state_t*)calloc(1, sizeof(usart_state_t));
+    uint8_t* rx = (uint8_t*)malloc(USART_RX_BUFSIZE);
+    uint8_t* tx = (uint8_t*)malloc(USART_TX_BUFSIZE);
+    if (!st || !rx || !tx) {
+      free(st);
+      free(rx);
+      free(tx);
+      return;
+    }
+    st->rx_buf = rx;
+    st->tx_buf = tx;
+    usart_states[n] = st;
   }
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
     switch (n) {

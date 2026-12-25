@@ -90,14 +90,43 @@ __attribute__((format(printf, 1, 2))) static void emit_fmt(
 
 static int get_type_size(TypeInfo* t, uint16_t line);
 
+static StructDef* find_struct(char* name);
+static Member* find_member(StructDef* sd, char* name);
+
 static void visit_struct_decl(ASTNode* node) {
+  if (find_struct(node->as.decl.name)) {
+    compiler_error(
+        "Codegen error at line %d: redefinition of struct '%s'\n", node->line,
+        node->as.decl.name
+    );
+  }
+  if (!node->first_child) {
+    compiler_error(
+        "Codegen error at line %d: struct '%s' has no members\n", node->line,
+        node->as.decl.name
+    );
+  }
   StructDef* sd = (StructDef*)calloc(1, sizeof(StructDef));
+  if (!sd) compiler_error("Error: Out of memory\n");
   sd->name = intern_string(node->as.decl.name);
+  sd->size = -1;  // Incomplete until laid out (catches self-containment)
+  // Link immediately so codegen_cleanup() frees it if a later error longjmps.
+  sd->next = state.structs;
+  state.structs = sd;
   int offset = 0;
 
   ASTNode* mem_node = node->first_child;
   while (mem_node) {
+    if (find_member(sd, mem_node->as.decl.name)) {
+      compiler_error(
+          "Codegen error at line %d: duplicate member '%s' in struct '%s'\n",
+          mem_node->line, mem_node->as.decl.name, sd->name
+      );
+    }
     Member* m = (Member*)calloc(1, sizeof(Member));
+    if (!m) compiler_error("Error: Out of memory\n");
+    m->next = sd->members;
+    sd->members = m;
     m->name = intern_string(mem_node->as.decl.name);
     m->offset = offset;
     m->type = ast_clone_type(mem_node->as.decl.var_type);
@@ -111,14 +140,10 @@ static void visit_struct_decl(ASTNode* node) {
       );
     }
     offset += member_size;
-    m->next = sd->members;
-    sd->members = m;
 
     mem_node = mem_node->next_sibling;
   }
   sd->size = offset;
-  sd->next = state.structs;
-  state.structs = sd;
 }
 
 static StructDef* find_struct(char* name) {
@@ -243,6 +268,12 @@ static int get_type_size(TypeInfo* t, uint16_t line) {
             t->struct_name ? t->struct_name : "<anon>"
         );
       }
+      if (sd->size < 0) {
+        compiler_error(
+            "Codegen error at line %d: struct '%s' contains itself\n", line,
+            sd->name
+        );
+      }
       return sd->size;
     }
     case TYPE_VOID:
@@ -311,6 +342,7 @@ static void visit_program(ASTNode* node) {
 
 static void compute_stack_peak(ASTNode* node, int* cur, int* peak) {
   if (!node) return;
+  compiler_check_stack();
   switch (node->type) {
     case AST_VAR_DECL: {
       int size = get_type_size(node->as.decl.var_type, node->line);
@@ -594,6 +626,7 @@ static int get_pointee_stride(TypeInfo* t, uint16_t line) {
 
 static int16_t eval_const_expr(ASTNode* expr) {
   if (!expr) return 0;
+  compiler_check_stack();
   switch (expr->type) {
     case AST_NUMBER:
       return (int16_t)(uint16_t)expr->as.number.int_val;
@@ -854,6 +887,7 @@ static void visit_var_access(ASTNode* node) {
 
 static TypeInfo* get_expr_type(ASTNode* node) {
   if (!node) return NULL;
+  compiler_check_stack();
   switch (node->type) {
     case AST_VAR_ACCESS: {
       Symbol* s = find_symbol(node->as.var.name);
@@ -927,6 +961,7 @@ static TypeInfo* get_expr_type(ASTNode* node) {
 
 static bool is_unsigned_expr(ASTNode* node) {
   if (!node) return false;
+  compiler_check_stack();
   TypeInfo* t = get_expr_type(node);
   if (t) {
     // uint8_t (0..255) promotes to signed 16-bit int in C; uint16_t and
@@ -993,6 +1028,7 @@ static void emit_comparison(bool swap_operands, const char* branch_op) {
 }
 
 static void visit_lvalue(ASTNode* node) {
+  compiler_check_stack();
   if (node->type == AST_VAR_ACCESS) {
     Symbol* s = find_symbol(node->as.var.name);
     if (s) {
@@ -1582,6 +1618,8 @@ static void visit(ASTNode* node) {
 void codegen_cleanup(void) {
   clear_symbols();
   clear_globals();
+  state.current_func_end_label = NULL;
+  state.current_func_return_type = NULL;
 
   StructDef* sd = state.structs;
   while (sd) {

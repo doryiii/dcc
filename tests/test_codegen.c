@@ -973,6 +973,23 @@ int test_codegen_size_limits() {
   return 0;
 }
 
+int test_codegen_struct_errors() {
+  EXPECT_ERROR(
+      "struct_errors",
+      "struct S { uint8_t a; };\nstruct S { uint8_t b; };\n"
+  );
+  EXPECT_ERROR("struct_errors", "struct S { uint8_t a; uint16_t a; };\n");
+  EXPECT_ERROR("struct_errors", "struct S { uint8_t a; struct S self; };\n");
+  EXPECT_ERROR("struct_errors", "struct E { };\n");
+  // After a struct error, the next compile starts clean (no leaked defs).
+  EXPECT_ASM(
+      "struct_errors", "struct S { uint8_t a; uint16_t b; };\nstruct S s;\n",
+      "s = 0x4000\n"
+  );
+  printf("PASS: test_codegen_struct_errors\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -995,5 +1012,6 @@ int main() {
   failed += test_codegen_lvalue_validation();
   failed += test_codegen_call_and_addr_types();
   failed += test_codegen_size_limits();
+  failed += test_codegen_struct_errors();
   return failed > 0 ? 1 : 0;
 }

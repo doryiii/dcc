@@ -250,6 +250,14 @@ int main(void) {
   while (1) {
     if (setjmp(err_buf) != 0) {
       usart_resume_rx(2);
+      // Free compiler state first: after an out-of-memory error the heap is
+      // still full while we print and drain the rest of the input.
+      parser_cleanup();
+      dasm_cleanup();
+      codegen_cleanup();
+      preprocessor_cleanup();
+      ast_free_all();
+      ast_free_string_pool();
       if (!eof_reached) {
         printf("Compilation failed; discarding input until EOT/NULL...\n");
         while (!eof_reached) {
@@ -258,12 +266,6 @@ int main(void) {
           if (c == '\0' || c == 0x04) eof_reached = true;
         }
       }
-      parser_cleanup();
-      dasm_cleanup();
-      codegen_cleanup();
-      preprocessor_cleanup();
-      ast_free_all();
-      ast_free_string_pool();
       usart_tx_flush(2);
     }
 

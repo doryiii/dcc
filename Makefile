@@ -23,7 +23,7 @@ dcc: src/compiler/main.c $(COMPILER_SRC) $(HEADERS)
 dasm: src/assembler/main.c $(ASSEMBLER_SRC) $(HEADERS)
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
 
-test_lexer: tests/test_lexer.c src/compiler/lexer.c $(HEADERS)
+test_lexer: tests/test_lexer.c src/compiler/lexer.c src/compiler/error.c $(HEADERS)
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
 	./$@
 
@@ -35,7 +35,7 @@ test_codegen: tests/test_codegen.c $(COMPILER_SRC) $(HEADERS)
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
 	./$@
 
-test_preprocessor: tests/test_preprocessor.c src/compiler/preprocessor.c $(HEADERS)
+test_preprocessor: tests/test_preprocessor.c src/compiler/preprocessor.c src/compiler/error.c $(HEADERS)
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
 	./$@
 

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "error.h"
+
 static int unget_buf = -1;
 static int (*get_char_cb)(void) = NULL;
 static int current_line = 1;
@@ -18,6 +20,7 @@ void lexer_init(int (*getchar_cb)(void)) {
   unget_buf = -1;
   current_line = 1;
   if (!lexeme) lexeme = (char*)malloc(LEXEME_BUF_SIZE);
+  if (!lexeme) compiler_error("Error: Out of memory\n");
 }
 
 void lexer_cleanup(void) {

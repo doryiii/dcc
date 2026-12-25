@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "error.h"
+
 typedef struct Macro {
   char* name;
   char* value;
@@ -37,6 +39,23 @@ static bool pp_escape = false;
 static bool pp_block_star = false;
 static bool at_line_start = true;
 
+// Heap buffers live in statics so preprocessor_cleanup() can free them if a
+// compiler_error() longjmps out mid-directive or mid-expansion.
+static char* dir_line = NULL;
+static char** call_args = NULL;
+static int num_call_args = 0;
+
+__attribute__((noreturn)) static void pp_oom(void) {
+  compiler_error("Error: Out of memory\n");
+}
+
+static void free_call_args(void) {
+  for (int j = 0; j < num_call_args; j++) free(call_args[j]);
+  free(call_args);
+  call_args = NULL;
+  num_call_args = 0;
+}
+
 #define INITIAL_PENDING_CAP 256
 
 static int raw_getc(void) {
@@ -52,19 +71,22 @@ static void raw_ungetc(int c) {
   if (c != EOF) raw_pushback = c;
 }
 
+// Takes ownership of name and args (freed here on allocation failure).
 static void add_macro(
-    const char* name, const char* value, char** args, int num_args, bool is_func
+    char* name, const char* value, char** args, int num_args, bool is_func
 ) {
   Macro* m = (Macro*)malloc(sizeof(Macro));
-  if (!m) return;
-  m->name = strdup(name);
-  m->value = strdup(value);
-  if (!m->name || !m->value) {
-    free(m->name);
-    free(m->value);
+  char* v = strdup(value);
+  if (!m || !v) {
     free(m);
-    return;
+    free(v);
+    free(name);
+    for (int i = 0; i < num_args; i++) free(args[i]);
+    free(args);
+    pp_oom();
   }
+  m->name = name;
+  m->value = v;
   m->args = args;
   m->num_args = num_args;
   m->is_func = is_func;
@@ -87,6 +109,9 @@ void preprocessor_cleanup(void) {
   }
   macros = NULL;
 
+  free(dir_line);
+  dir_line = NULL;
+  free_call_args();
   free(pending_buf);
   pending_buf = NULL;
   pending_cap = 0;
@@ -111,6 +136,7 @@ void preprocessor_init(int (*getchar_cb)(void)) {
   if (!pending_buf) {
     pending_cap = INITIAL_PENDING_CAP;
     pending_buf = (char*)malloc(pending_cap);
+    if (!pending_buf) pp_oom();
   }
   pending_pos = 0;
   pending_len = 0;
@@ -128,7 +154,7 @@ static void append_n_to_pending(const char* s, int len) {
     // Doubling past 16384 would overflow a 16-bit AVR int (and loop forever).
     while (new_cap < need) new_cap = (new_cap > 16384) ? need : new_cap * 2;
     char* grown = (char*)realloc(pending_buf, new_cap);
-    if (!grown) return;
+    if (!grown) pp_oom();
     pending_buf = grown;
     pending_cap = new_cap;
   }
@@ -190,8 +216,8 @@ static void handle_directive(void) {
   int cap = 128;
   int len = 0;
   int extra_newlines = 0;
-  char* line = (char*)malloc(cap);
-  if (!line) return;
+  char* line = dir_line = (char*)malloc(cap);
+  if (!line) pp_oom();
 
   char quote = '\0';
   bool esc = false;
@@ -205,8 +231,8 @@ static void handle_directive(void) {
       if (len + 2 >= cap) {
         cap *= 2;
         char* grown = (char*)realloc(line, cap);
-        if (!grown) break;
-        line = grown;
+        if (!grown) pp_oom();
+        line = dir_line = grown;
       }
       line[len++] = (char)c;
       if (esc) {
@@ -228,8 +254,8 @@ static void handle_directive(void) {
       if (len + 2 >= cap) {
         cap *= 2;
         char* grown = (char*)realloc(line, cap);
-        if (!grown) break;
-        line = grown;
+        if (!grown) pp_oom();
+        line = dir_line = grown;
       }
       line[len++] = (char)c;
       continue;
@@ -245,8 +271,8 @@ static void handle_directive(void) {
         if (len + 2 >= cap) {
           cap *= 2;
           char* grown = (char*)realloc(line, cap);
-          if (!grown) break;
-          line = grown;
+          if (!grown) pp_oom();
+          line = dir_line = grown;
         }
         line[len++] = ' ';
         int prev = 0;
@@ -264,8 +290,8 @@ static void handle_directive(void) {
     if (len + 2 >= cap) {
       cap *= 2;
       char* grown = (char*)realloc(line, cap);
-      if (!grown) break;
-      line = grown;
+      if (!grown) pp_oom();
+      line = dir_line = grown;
     }
     line[len++] = (char)c;
   }
@@ -282,6 +308,7 @@ static void handle_directive(void) {
     int name_len = (int)(s - name_start);
     if (name_len > 0) {
       char* name = strndup(name_start, name_len);
+      if (!name) pp_oom();
       char** args = NULL;
       int num_args = 0;
       bool is_func = false;
@@ -296,10 +323,15 @@ static void handle_directive(void) {
           if (arg_len > 0) {
             char** grown =
                 (char**)realloc(args, sizeof(char*) * (num_args + 1));
-            if (grown) {
-              args = grown;
-              args[num_args++] = strndup(arg_start, arg_len);
+            char* arg = grown ? strndup(arg_start, arg_len) : NULL;
+            if (grown) args = grown;
+            if (!arg) {
+              for (int j = 0; j < num_args; j++) free(args[j]);
+              free(args);
+              free(name);
+              pp_oom();
             }
+            args[num_args++] = arg;
           }
           while (isspace((unsigned char)*s)) s++;
         }
@@ -311,17 +343,12 @@ static void handle_directive(void) {
       while (vlen > 0 && isspace((unsigned char)s[vlen - 1])) {
         s[--vlen] = '\0';
       }
-      if (name) {
-        add_macro(name, s, args, num_args, is_func);
-        free(name);
-      } else {
-        for (int j = 0; j < num_args; j++) free(args[j]);
-        free(args);
-      }
+      add_macro(name, s, args, num_args, is_func);
     }
   }
 
   free(line);
+  dir_line = NULL;
   for (int n = 0; n < extra_newlines; n++) {
     append_char_to_pending('\n');
   }
@@ -457,8 +484,7 @@ int preprocessor_getchar(void) {
         continue;
       }
 
-      char** call_args = NULL;
-      int num_call_args = 0;
+      free_call_args();
       next_c = raw_getc();
       while (next_c != ')' && next_c != EOF) {
         while (isspace((unsigned char)next_c)) {
@@ -499,10 +525,11 @@ int preprocessor_getchar(void) {
 
         char** grown =
             (char**)realloc(call_args, sizeof(char*) * (num_call_args + 1));
-        if (grown) {
-          call_args = grown;
-          call_args[num_call_args++] = strdup(arg);
-        }
+        if (!grown) pp_oom();
+        call_args = grown;
+        call_args[num_call_args] = strdup(arg);
+        if (!call_args[num_call_args]) pp_oom();
+        num_call_args++;
         if (next_c == ',') {
           next_c = raw_getc();
         } else if (next_c == ')') {
@@ -541,8 +568,7 @@ int preprocessor_getchar(void) {
           append_char_to_pending(*m_val++);
         }
       }
-      for (int j = 0; j < num_call_args; j++) free(call_args[j]);
-      free(call_args);
+      free_call_args();
       continue;
     }
 
