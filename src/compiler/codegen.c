@@ -1025,7 +1025,16 @@ static void visit_asm(ASTNode* node) {
   }
 }
 
+// rcall is PC-relative, so calls stay position-independent (the same code runs
+// at 0x0000 or at APP_START) as long as caller and callee are within +-4 KB.
 static void emit_pic_call(const char* target) {
+  EMIT("    rcall %s\n", target);
+}
+
+// Position-independent call with full 64 KB reach, via icall on a PC-relative
+// target. Only used from the startup code, whose callees (__global_init, main)
+// are emitted last and can be more than 4 KB away.
+static void emit_far_pic_call(const char* target) {
   int l_get_pc = next_label();
   EMIT("    rcall L_get_pc_%d\n", l_get_pc);
   EMIT("L_get_pc_%d:\n", l_get_pc);
@@ -1208,8 +1217,8 @@ void codegen_prologue(void) {
   EMIT("    rjmp L%d\n", l_bss_loop);
   EMIT("L%d:\n", l_bss_done);
 
-  emit_pic_call("__global_init");
-  emit_pic_call("main");
+  emit_far_pic_call("__global_init");
+  emit_far_pic_call("main");
   EMIT("L_inf_loop:\n");
   EMIT("    rjmp L_inf_loop\n\n");
 }

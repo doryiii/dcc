@@ -413,6 +413,55 @@ int test_codegen_globals() {
   return 0;
 }
 
+int test_codegen_rcall() {
+  const char* source =
+      "int helper(int x) { return x + 1; }\n"
+      "int caller(int x) { return forward_fn(x) + helper(x); }\n"
+      "int forward_fn(int x) { return x * 2; }\n"
+      "int main(void) { return caller(3); }\n";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  const char* required[] = {
+      "    rcall forward_fn\n",
+      "    rcall helper\n",
+      "    rcall caller\n",
+      "lo8(pm(__global_init - L_get_pc_",
+      "lo8(pm(main - L_get_pc_",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(stderr, "FAIL: test_codegen_rcall: missing '%s'\n", required[i]);
+      ast_free_node(ast);
+      return 1;
+    }
+  }
+  if (strstr(buffer, "pm(helper") != NULL ||
+      strstr(buffer, "pm(caller") != NULL ||
+      strstr(buffer, "pm(forward_fn") != NULL) {
+    fprintf(
+        stderr,
+        "FAIL: test_codegen_rcall: unexpected far PIC thunk for user call\n"
+    );
+    ast_free_node(ast);
+    return 1;
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_rcall\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -424,5 +473,6 @@ int main() {
   failed += test_codegen_unsigned_comparisons();
   failed += test_codegen_isr();
   failed += test_codegen_globals();
+  failed += test_codegen_rcall();
   return failed > 0 ? 1 : 0;
 }
