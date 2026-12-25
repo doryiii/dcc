@@ -265,6 +265,13 @@ int* nums_at(uint8_t i) { return &g_nums[i]; }
 
 uint16_t big_u16(void) { return 40000; }
 
+void test_flmap(void) {
+  // The bootloader hands over with FLMAP mapping the app's flash section at
+  // data address 0x8000, so the first app word (`jmp __init`) reads back.
+  uint8_t* app = (uint8_t*)0x8000;
+  check('w', app[0] == 0x0C && app[1] == 0x94, app[1]);
+}
+
 int main(void) {
   uinit();
   uputc('\r');
@@ -278,6 +285,7 @@ int main(void) {
   test_block_scopes();
   test_unsigned_shift();
   test_call_types();
+  test_flmap();
   uputc(']');
   if (fails == 0) {
     uputc('O');

@@ -51,14 +51,14 @@ static inline void pgm_word_write(uint32_t address, uint16_t data) {
   );
 }
 
-static inline void pgm_jmp_far(uint32_t word_address) {
+// ijmp takes a 16-bit word address (covers all 128 KB) and ignores RAMPZ;
+// RAMPZ is cleared so the app starts from the reset value.
+static inline void pgm_jmp_far(uint16_t word_address) {
   __asm__ __volatile__(
-      "movw r30, %A0\n\t"
-      "out %1, %C0\n\t"
+      "out %1, __zero_reg__\n\t"
       "ijmp\n\t"
       :
-      : "r"(word_address), "I"(_SFR_IO_ADDR(RAMPZ))
-      : "r30", "r31"
+      : "z"(word_address), "I"(_SFR_IO_ADDR(RAMPZ))
   );
 }
 
@@ -332,6 +332,15 @@ int main(void) {
 
   cli();  // Disable interrupts before jumping
   usart_deinit(2);
+  // No .rodata reads past this point: FLMAP no longer maps bootloader flash.
+  // Map the app's own 32 KB flash section into data space 0x8000..0xFFFF
+  // (section 3 = 0x18000 = the reset default for BOOTSIZE_FUSE=0xC0), so the
+  // app sees the same FLMAP it would get after a reset.
+  ccp_write_io(
+      (void*)&NVMCTRL.CTRLB,
+      (NVMCTRL.CTRLB & ~NVMCTRL_FLMAP_gm) |
+          (uint8_t)((APP_START >> 15) << NVMCTRL_FLMAP_gp)
+  );
   // Restore interrupt vectors to application section (IVSEL = 0)
   ccp_write_io((void*)&CPUINT.CTRLA, 0);
 

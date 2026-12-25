@@ -281,7 +281,7 @@ def test_semantics(runner):
             f"semantics.c runtime checks failed: {sess.text(app_start_pos)!r}",
         )
         app_out = sess.text(app_start_pos)
-        expected_ids = [chr(c) for c in range(ord("a"), ord("v") + 1)]
+        expected_ids = [chr(c) for c in range(ord("a"), ord("w") + 1)]
         for cid in expected_ids:
             assert_true(
                 f"{cid}+ " in app_out,
