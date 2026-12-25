@@ -248,7 +248,52 @@ def test_features(runner):
     size = verify_flash_matches_host(runner, src_path, "features.c")
     m = re.search(r"Codegen RAM low watermark: (\d+)", log)
     wm = f", RAM low watermark {m.group(1)} B" if m else ""
-    print(f"PASS: test_device_features (33/33 checks, {size} B{wm})")
+    print(
+        f"PASS: test_device_features "
+        f"({len(expected_ids)}/{len(expected_ids)} checks, {size} B{wm})"
+    )
+
+
+def test_semantics(runner):
+    src_path = os.path.join(DEV_DIR, "semantics.c")
+    src = open(src_path, "rb").read()
+    sess = SerialSession(runner.port, runner.baud)
+    try:
+        time.sleep(0.15)
+        runner.reset_chip()
+        assert_true(
+            sess.wait_for("====================\r\n", 10),
+            "Timed out waiting for bootloader prompt",
+        )
+        sess.send_source(src)
+        matched = sess.wait_for(("Jumping to app...", "discarding input"), 45)
+        log = sess.text()
+        assert_true(
+            matched == "Jumping to app...",
+            f"semantics.c failed to compile on device:\n{log[-800:]}",
+        )
+        app_start_pos = sess.pos()
+        assert_true(
+            sess.wait_for("]OK\r\n", 10, start=app_start_pos),
+            f"semantics.c runtime checks failed: {sess.text(app_start_pos)!r}",
+        )
+        app_out = sess.text(app_start_pos)
+        expected_ids = [chr(c) for c in range(ord("a"), ord("m") + 1)]
+        for cid in expected_ids:
+            assert_true(
+                f"{cid}+ " in app_out,
+                f"Check '{cid}' missing or failed in output: {app_out!r}",
+            )
+    finally:
+        sess.close()
+
+    size = verify_flash_matches_host(runner, src_path, "semantics.c")
+    m = re.search(r"Codegen RAM low watermark: (\d+)", log)
+    wm = f", RAM low watermark {m.group(1)} B" if m else ""
+    print(
+        f"PASS: test_device_semantics "
+        f"({len(expected_ids)}/{len(expected_ids)} checks, {size} B{wm})"
+    )
 
 
 def test_isr(runner):
@@ -387,6 +432,7 @@ def main():
     t0 = time.time()
     runner.preflight()
     test_features(runner)
+    test_semantics(runner)
     test_isr(runner)
     test_recovery_and_blink(runner)
     print(f"All on-device tests passed in {time.time() - t0:.1f}s!")
