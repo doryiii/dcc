@@ -319,7 +319,7 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
 
   state.stack_offset = 1;
   char end_label[64];
-  snprintf(end_label, sizeof(end_label), "L_end_%s", node->as.decl.name);
+  snprintf(end_label, sizeof(end_label), ".L_end_%s", node->as.decl.name);
   state.current_func_end_label = end_label;
   state.current_func_return_type = node->as.decl.var_type;
 
@@ -702,12 +702,12 @@ static void emit_comparison(bool swap_operands, const char* branch_op) {
     EMIT("    cp r24, r22\n");
     EMIT("    cpc r25, r23\n");
   }
-  EMIT("    %s L%d\n", branch_op, l_true);
+  EMIT("    %s .L%d\n", branch_op, l_true);
   EMIT("    ldi r24, 0\n");
-  EMIT("    rjmp L%d\n", l_done);
-  EMIT("L%d:\n", l_true);
+  EMIT("    rjmp .L%d\n", l_done);
+  EMIT(".L%d:\n", l_true);
   EMIT("    ldi r24, 1\n");
-  EMIT("L%d:\n", l_done);
+  EMIT(".L%d:\n", l_done);
   EMIT("    clr r25\n");
 }
 
@@ -840,12 +840,12 @@ static void visit_unary_op(ASTNode* node) {
     int l_true = next_label();
     int l_done = next_label();
     EMIT("    or r24, r25\n");
-    EMIT("    breq L%d\n", l_true);
+    EMIT("    breq .L%d\n", l_true);
     EMIT("    ldi r24, 0\n");
-    EMIT("    rjmp L%d\n", l_done);
-    EMIT("L%d:\n", l_true);
+    EMIT("    rjmp .L%d\n", l_done);
+    EMIT(".L%d:\n", l_true);
     EMIT("    ldi r24, 1\n");
-    EMIT("L%d:\n", l_done);
+    EMIT(".L%d:\n", l_done);
     EMIT("    clr r25\n");
   } else {
     compiler_error(
@@ -870,31 +870,31 @@ static void visit_if(ASTNode* node) {
   visit(node->as.if_stmt.cond);
   EMIT("    or r24, r25\n");
   EMIT("    brne .+2\n");
-  EMIT("    rjmp L%d\n", l_else);
+  EMIT("    rjmp .L%d\n", l_else);
 
   visit(node->as.if_stmt.then_branch);
 
   if (node->as.if_stmt.else_branch) {
-    EMIT("    rjmp L%d\n", l_end);
-    EMIT("L%d:\n", l_else);
+    EMIT("    rjmp .L%d\n", l_end);
+    EMIT(".L%d:\n", l_else);
     visit(node->as.if_stmt.else_branch);
   }
-  EMIT("L%d:\n", l_end);
+  EMIT(".L%d:\n", l_end);
 }
 
 static void visit_while(ASTNode* node) {
   int l_start = next_label();
   int l_end = next_label();
 
-  EMIT("L%d:\n", l_start);
+  EMIT(".L%d:\n", l_start);
   visit(node->as.loop.cond);
   EMIT("    or r24, r25\n");
   EMIT("    brne .+2\n");
-  EMIT("    rjmp L%d\n", l_end);
+  EMIT("    rjmp .L%d\n", l_end);
 
   visit(node->as.loop.body);
-  EMIT("    rjmp L%d\n", l_start);
-  EMIT("L%d:\n", l_end);
+  EMIT("    rjmp .L%d\n", l_start);
+  EMIT(".L%d:\n", l_end);
 }
 
 static void visit_for(ASTNode* node) {
@@ -903,19 +903,19 @@ static void visit_for(ASTNode* node) {
   int l_start = next_label();
   int l_end = next_label();
 
-  EMIT("L%d:\n", l_start);
+  EMIT(".L%d:\n", l_start);
   if (node->as.loop.cond) {
     visit(node->as.loop.cond);
     EMIT("    or r24, r25\n");
     EMIT("    brne .+2\n");
-    EMIT("    rjmp L%d\n", l_end);
+    EMIT("    rjmp .L%d\n", l_end);
   }
 
   visit(node->as.loop.body);
   if (node->as.loop.inc) visit(node->as.loop.inc);
 
-  EMIT("    rjmp L%d\n", l_start);
-  EMIT("L%d:\n", l_end);
+  EMIT("    rjmp .L%d\n", l_start);
+  EMIT(".L%d:\n", l_end);
 }
 
 static void visit_binary_op(ASTNode* node) {
@@ -925,16 +925,16 @@ static void visit_binary_op(ASTNode* node) {
     visit(node->as.binary.left);
     EMIT("    or r24, r25\n");
     EMIT("    brne .+2\n");
-    EMIT("    rjmp L%d\n", l_false);
+    EMIT("    rjmp .L%d\n", l_false);
     visit(node->as.binary.right);
     EMIT("    or r24, r25\n");
     EMIT("    brne .+2\n");
-    EMIT("    rjmp L%d\n", l_false);
+    EMIT("    rjmp .L%d\n", l_false);
     EMIT("    ldi r24, 1\n");
-    EMIT("    rjmp L%d\n", l_done);
-    EMIT("L%d:\n", l_false);
+    EMIT("    rjmp .L%d\n", l_done);
+    EMIT(".L%d:\n", l_false);
     EMIT("    ldi r24, 0\n");
-    EMIT("L%d:\n", l_done);
+    EMIT(".L%d:\n", l_done);
     EMIT("    clr r25\n");
     return;
   }
@@ -945,16 +945,16 @@ static void visit_binary_op(ASTNode* node) {
     visit(node->as.binary.left);
     EMIT("    or r24, r25\n");
     EMIT("    breq .+2\n");
-    EMIT("    rjmp L%d\n", l_true);
+    EMIT("    rjmp .L%d\n", l_true);
     visit(node->as.binary.right);
     EMIT("    or r24, r25\n");
     EMIT("    breq .+2\n");
-    EMIT("    rjmp L%d\n", l_true);
+    EMIT("    rjmp .L%d\n", l_true);
     EMIT("    ldi r24, 0\n");
-    EMIT("    rjmp L%d\n", l_done);
-    EMIT("L%d:\n", l_true);
+    EMIT("    rjmp .L%d\n", l_done);
+    EMIT(".L%d:\n", l_true);
     EMIT("    ldi r24, 1\n");
-    EMIT("L%d:\n", l_done);
+    EMIT(".L%d:\n", l_done);
     EMIT("    clr r25\n");
     return;
   }
@@ -1002,13 +1002,13 @@ static void visit_binary_op(ASTNode* node) {
       int l_loop = next_label();
       int l_done = next_label();
       EMIT("    tst r22\n");
-      EMIT("    breq L%d\n", l_done);
-      EMIT("L%d:\n", l_loop);
+      EMIT("    breq .L%d\n", l_done);
+      EMIT(".L%d:\n", l_loop);
       EMIT("    lsl r24\n");
       EMIT("    rol r25\n");
       EMIT("    dec r22\n");
-      EMIT("    brne L%d\n", l_loop);
-      EMIT("L%d:\n", l_done);
+      EMIT("    brne .L%d\n", l_loop);
+      EMIT(".L%d:\n", l_done);
       break;
     }
     case TOK_RSHIFT: {
@@ -1019,13 +1019,13 @@ static void visit_binary_op(ASTNode* node) {
       int l_loop = next_label();
       int l_done = next_label();
       EMIT("    tst r22\n");
-      EMIT("    breq L%d\n", l_done);
-      EMIT("L%d:\n", l_loop);
+      EMIT("    breq .L%d\n", l_done);
+      EMIT(".L%d:\n", l_loop);
       EMIT("    %s r25\n", is_unsigned ? "lsr" : "asr");
       EMIT("    ror r24\n");
       EMIT("    dec r22\n");
-      EMIT("    brne L%d\n", l_loop);
-      EMIT("L%d:\n", l_done);
+      EMIT("    brne .L%d\n", l_loop);
+      EMIT(".L%d:\n", l_done);
       break;
     }
     case TOK_LT:
@@ -1251,18 +1251,18 @@ void codegen_prologue(void) {
   EMIT("    ldi r25, hi8(__bss_end)\n");
   int l_bss_loop = next_label();
   int l_bss_done = next_label();
-  EMIT("L%d:\n", l_bss_loop);
+  EMIT(".L%d:\n", l_bss_loop);
   EMIT("    cp r26, r24\n");
   EMIT("    cpc r27, r25\n");
-  EMIT("    breq L%d\n", l_bss_done);
+  EMIT("    breq .L%d\n", l_bss_done);
   EMIT("    st X+, r1\n");
-  EMIT("    rjmp L%d\n", l_bss_loop);
-  EMIT("L%d:\n", l_bss_done);
+  EMIT("    rjmp .L%d\n", l_bss_loop);
+  EMIT(".L%d:\n", l_bss_done);
 
   EMIT("    call __global_init\n");
   EMIT("    call main\n");
-  EMIT("L_inf_loop:\n");
-  EMIT("    rjmp L_inf_loop\n\n");
+  EMIT(".L_inf_loop:\n");
+  EMIT("    rjmp .L_inf_loop\n\n");
 }
 
 void codegen_epilogue(void) {

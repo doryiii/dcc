@@ -292,6 +292,62 @@ int test_dasm_call_jmp_and_base() {
   return 0;
 }
 
+int test_dasm_local_label_scoping() {
+  // Two functions that both define and jump to `.L0` (forward in-page +
+  // backward), verifying active-page in-RAM patching and local symbol flushing.
+  uint8_t page[512];
+  memset(page, 0xFF, sizeof(page));
+  host_buffer = page;
+  dasm_init();
+  dasm_set_active_page(0, page);
+
+  const char* lines[] = {
+      ".global fn1\n",
+      "fn1:\n",
+      "    rjmp .L0\n",  // pc=0 -> forward to pc=4 (k = +1 -> 0xC001)
+      "    nop\n",       // pc=2
+      ".L0:\n",
+      "    rjmp .L0\n",  // pc=4 -> backward to pc=4 (k = -1 -> 0xCFFF)
+      "    ret\n",       // pc=6
+      ".global fn2\n",
+      "fn2:\n",
+      "    rjmp .L0\n",  // pc=8 -> forward to pc=14 (k = +2 -> 0xC002)
+      "    nop\n",       // pc=10
+      "    nop\n",       // pc=12
+      ".L0:\n",
+      "    ret\n",       // pc=14
+  };
+  uint32_t pc = 0;
+  for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+    uint32_t inst = 0;
+    int len = dasm_emit(lines[i], &inst);
+    if (len < 0) {
+      fprintf(stderr, "FAIL: test_dasm_local_label_scoping emit failed\n");
+      return 1;
+    }
+    for (int b = 0; b < len; b++) page[pc + b] = (inst >> (b * 8)) & 0xFF;
+    pc += len;
+  }
+  dasm_flush_locals();
+  dasm_set_active_page(0, NULL);
+
+  // Notice: we check `page` BEFORE dasm_apply_fixups() to prove in-page `.L0`
+  // forward fixups were already patched directly in RAM and freed!
+  uint16_t* w = (uint16_t*)page;
+  if (w[0] != 0xC001 || w[2] != 0xCFFF || w[4] != 0xC002) {
+    fprintf(
+        stderr,
+        "FAIL: test_dasm_local_label_scoping: got 0x%04X 0x%04X 0x%04X\n",
+        w[0], w[2], w[4]
+    );
+    return 1;
+  }
+
+  dasm_cleanup();
+  printf("PASS: test_dasm_local_label_scoping\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_dasm_basic();
@@ -300,5 +356,6 @@ int main() {
   failed += test_dasm_new_opcodes();
   failed += test_dasm_errors();
   failed += test_dasm_call_jmp_and_base();
+  failed += test_dasm_local_label_scoping();
   return failed > 0 ? 1 : 0;
 }

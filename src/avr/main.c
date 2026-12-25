@@ -152,14 +152,22 @@ static void paint_free_ram(void) {
   while (p < end) *p++ = (char)RAM_PAINT;
 }
 
-// Smallest heap-to-stack gap seen since paint_free_ram(). Conservative: heap
-// memory freed back above __brkval counts as used.
+// Smallest untouched gap between peak heap and deepest stack since
+// paint_free_ram(). Because free() can shrink __brkval back below peak heap,
+// scan [heap_top() .. SP) for the longest contiguous run of RAM_PAINT.
 static uint16_t min_free_ram(void) {
-  char* start = heap_top();
-  char* p = start;
+  char* p = heap_top();
   char* end = (char*)SP;
-  while (p < end && *p == (char)RAM_PAINT) p++;
-  return (uint16_t)(p - start);
+  uint16_t best = 0;
+  uint16_t cur = 0;
+  while (p < end) {
+    if (*p++ == (char)RAM_PAINT) {
+      if (++cur > best) best = cur;
+    } else {
+      cur = 0;
+    }
+  }
+  return best;
 }
 
 
@@ -183,6 +191,7 @@ static void avr_emit_cb(const char* line) {
       if (offset == PROGMEM_PAGE_SIZE - 1) {
         write_page(avr_pc - PROGMEM_PAGE_SIZE, current_page_buf);
         memset(current_page_buf, 0xFF, PROGMEM_PAGE_SIZE);
+        dasm_set_active_page(avr_pc - APP_START, current_page_buf);
       }
     }
   }
@@ -247,17 +256,22 @@ int main(void) {
 
     dasm_init();
     dasm_set_base(APP_START);
+    dasm_set_active_page(0, current_page_buf);
     codegen_set_emit_cb(avr_emit_cb);
     codegen_prologue();
+    dasm_flush_locals();
     preprocessor_init(console_getchar);
     parser_init(preprocessor_getchar);
 
     ASTNode* decl;
     while ((decl = parse_top_level_declaration()) != NULL) {
       codegen_top_level(decl);
+      dasm_flush_locals();
       ast_free_node(decl);
     }
     codegen_epilogue();
+    dasm_flush_locals();
+    dasm_set_active_page(0, NULL);
 
     // Flush any remaining partial page
     uint32_t offset = (avr_pc - APP_START) % PROGMEM_PAGE_SIZE;

@@ -94,19 +94,19 @@ int test_codegen_if_and_comparisons() {
   fclose(out_file);
   out_file = NULL;
 
-  if (strstr(buffer, "breq L") == NULL) {
+  if (strstr(buffer, "breq .L") == NULL) {
     fprintf(stderr, "FAIL: test_codegen_if_and_comparisons: expected breq\n");
     return 1;
   }
-  if (strstr(buffer, "brlt L") == NULL) {
+  if (strstr(buffer, "brlt .L") == NULL) {
     fprintf(stderr, "FAIL: test_codegen_if_and_comparisons: expected brlt\n");
     return 1;
   }
-  if (strstr(buffer, "brge L") == NULL) {
+  if (strstr(buffer, "brge .L") == NULL) {
     fprintf(stderr, "FAIL: test_codegen_if_and_comparisons: expected brge\n");
     return 1;
   }
-  if (strstr(buffer, "brne L") == NULL) {
+  if (strstr(buffer, "brne .L") == NULL) {
     fprintf(stderr, "FAIL: test_codegen_if_and_comparisons: expected brne\n");
     return 1;
   }
@@ -164,7 +164,7 @@ int test_codegen_long_branch() {
   fclose(out_file);
   out_file = NULL;
 
-  if (strstr(buffer, "or r24, r25\n    brne .+2\n    rjmp L") == NULL) {
+  if (strstr(buffer, "or r24, r25\n    brne .+2\n    rjmp .L") == NULL) {
     fprintf(
         stderr,
         "FAIL: test_codegen_long_branch: expected 'or r24, r25 / brne .+2 / "
@@ -210,7 +210,7 @@ int test_codegen_operators() {
       "and r24, r22\n    and r25, r23",
       "or r24, r22\n    or r25, r23",
       "eor r24, r22\n    eor r25, r23",
-      "breq .+2\n    rjmp L",
+      "breq .+2\n    rjmp .L",
   };
   for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
     if (strstr(buffer, required[i]) == NULL) {
@@ -274,17 +274,17 @@ int test_codegen_unsigned_comparisons() {
   fclose(out_file);
   out_file = NULL;
 
-  if (strstr(buffer, "brlo L") == NULL) {
+  if (strstr(buffer, "brlo .L") == NULL) {
     fprintf(stderr, "FAIL: test_codegen_unsigned_comparisons: expected brlo\n");
     ast_free_node(ast);
     return 1;
   }
-  if (strstr(buffer, "brsh L") == NULL) {
+  if (strstr(buffer, "brsh .L") == NULL) {
     fprintf(stderr, "FAIL: test_codegen_unsigned_comparisons: expected brsh\n");
     ast_free_node(ast);
     return 1;
   }
-  if (strstr(buffer, "brlt L") != NULL || strstr(buffer, "brge L") != NULL) {
+  if (strstr(buffer, "brlt .L") != NULL || strstr(buffer, "brge .L") != NULL) {
     fprintf(
         stderr,
         "FAIL: test_codegen_unsigned_comparisons: unexpected signed branch\n"
@@ -530,7 +530,7 @@ int test_codegen_uint8_exprs() {
       "    ld r24, Z\n    inc r24\n    st Z, r24\n    clr r25\n",
       "    pop r25\n    pop r24\n    st Z, r24\n    clr r25\n",
       "    ldd r24, Y+1\n    ldd r25, Y+2\n    clr r25\n"
-      "    rjmp L_end_trunc_ret\n",
+      "    rjmp .L_end_trunc_ret\n",
   };
   for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
     if (strstr(buffer, required[i]) == NULL) {

@@ -36,7 +36,9 @@ typedef struct Symbol {
 typedef struct Fixup {
   struct Fixup* next;
   uint32_t patch_address;
+  uint32_t resolved_target;
   uint8_t type;
+  uint8_t has_resolved;
   char name[];
 } Fixup;
 
@@ -44,10 +46,17 @@ static Symbol* symbols = NULL;
 static Fixup* fixups = NULL;
 static uint32_t dasm_pc = 0;
 static uint32_t dasm_base = 0;
+static uint32_t active_page_offset = 0;
+static uint8_t* active_page_buf = NULL;
 // Set when a symbol or fixup could not be allocated; dasm_emit() then fails
 // instead of silently dropping it (which later shows up as bogus
 // "undefined symbol" errors or, worse, unpatched code).
 static bool dasm_oom = false;
+static bool dasm_local_err = false;
+
+static bool is_local_label(const char* name) {
+  return name[0] == '.' && name[1] == 'L';
+}
 
 void dasm_add_symbol(const char* name, uint32_t address) {
   Symbol* s = (Symbol*)malloc(sizeof(Symbol) + strlen(name) + 1);
@@ -69,12 +78,101 @@ static void add_fixup(const char* name, uint32_t patch_address, uint8_t type) {
   }
   strcpy(f->name, name);
   f->patch_address = patch_address;
+  f->resolved_target = 0;
   f->type = type;
+  f->has_resolved = 0;
   f->next = fixups;
   fixups = f;
 }
 
 static uint32_t find_symbol(const char* name);
+
+static int patch_single_word_fixup(
+    const Fixup* f, uint32_t address, uint8_t* word_bytes
+) {
+  uint16_t op = word_bytes[0] | (word_bytes[1] << 8);
+  int status = 0;
+  if (f->type == 0) {  // RJMP/RCALL (12-bit relative)
+    int32_t diff = (int32_t)(address - (f->patch_address + 2));
+    int32_t k = diff / 2;
+    if (k < -2048 || k > 2047) {
+      fprintf(
+          stderr,
+          "Assembler error: relative jump to '%s' out of range (%ld)\n",
+          f->name, (long)k
+      );
+      status = -1;
+    }
+    op |= ((uint16_t)k & 0x0FFF);
+  } else if (f->type == 1) {  // Conditional branch (7-bit relative)
+    int32_t diff = (int32_t)(address - (f->patch_address + 2));
+    int32_t k = diff / 2;
+    if (k < -64 || k > 63) {
+      fprintf(
+          stderr, "Assembler error: branch to '%s' out of range (%ld)\n",
+          f->name, (long)k
+      );
+      status = -1;
+    }
+    op |= (((uint16_t)k & 0x7F) << 3);
+  } else if (f->type == 2) {  // LDI LO8
+    uint8_t k = address & 0xFF;
+    op |= ((k & 0xF0) << 4) | (k & 0x0F);
+  } else if (f->type == 3) {  // LDI HI8
+    uint8_t k = (address >> 8) & 0xFF;
+    op |= ((k & 0xF0) << 4) | (k & 0x0F);
+  } else if (f->type == 4) {  // LDI PM_LO8
+    int32_t rel = (int32_t)(address - (f->patch_address - 4)) / 2;
+    uint8_t k = (uint32_t)rel & 0xFF;
+    op |= ((k & 0xF0) << 4) | (k & 0x0F);
+  } else if (f->type == 5) {  // LDI PM_HI8
+    int32_t rel = (int32_t)(address - (f->patch_address - 6)) / 2;
+    uint8_t k = ((uint32_t)rel >> 8) & 0xFF;
+    op |= ((k & 0xF0) << 4) | (k & 0x0F);
+  }
+  word_bytes[0] = op & 0xFF;
+  word_bytes[1] = (op >> 8) & 0xFF;
+  return status;
+}
+
+// Resolves pending fixups targeting a newly defined local `.L*` label. If a
+// fixup sits in the currently open 512-byte RAM page buffer, it is patched in
+// place and freed immediately (avoiding both heap retention and a later flash
+// page rewrite).
+static void resolve_local_label_fixups(const char* name, uint32_t address) {
+  Fixup** curr = &fixups;
+  while (*curr) {
+    Fixup* f = *curr;
+    if (!f->has_resolved && strcmp(f->name, name) == 0) {
+      if (active_page_buf != NULL && f->type != 6 &&
+          (f->patch_address & ~511U) == active_page_offset) {
+        uint32_t off = f->patch_address - active_page_offset;
+        if (patch_single_word_fixup(f, address, &active_page_buf[off]) < 0) {
+          dasm_local_err = true;
+        }
+        *curr = f->next;
+        free(f);
+        continue;
+      }
+      f->resolved_target = address;
+      f->has_resolved = 1;
+    }
+    curr = &f->next;
+  }
+}
+
+void dasm_flush_locals(void) {
+  Symbol** curr = &symbols;
+  while (*curr) {
+    Symbol* s = *curr;
+    if (is_local_label(s->name)) {
+      *curr = s->next;
+      free(s);
+    } else {
+      curr = &s->next;
+    }
+  }
+}
 
 int dasm_apply_fixups(
     dasm_read_page_fn read_page, dasm_write_page_fn write_page
@@ -87,7 +185,9 @@ int dasm_apply_fixups(
 
   while (f) {
     uint32_t address;
-    if (strcmp(f->name, ".") == 0) {
+    if (f->has_resolved) {
+      address = f->resolved_target;
+    } else if (strcmp(f->name, ".") == 0) {
       address = f->patch_address + 2;
     } else {
       address = find_symbol(f->name);
@@ -139,49 +239,9 @@ int dasm_apply_fixups(
       } else {
         SELECT_PAGE(f->patch_address);
         uint32_t page_off = f->patch_address - current_page;
-        uint16_t op = page_buf[page_off] | (page_buf[page_off + 1] << 8);
-
-        if (f->type == 0) {  // RJMP/RCALL (12-bit relative)
-          int32_t diff = (int32_t)(address - (f->patch_address + 2));
-          int32_t k = diff / 2;
-          if (k < -2048 || k > 2047) {
-            fprintf(
-                stderr,
-                "Assembler error: relative jump to '%s' out of range (%ld)\n",
-                f->name, (long)k
-            );
-            status = -1;
-          }
-          op |= ((uint16_t)k & 0x0FFF);
-        } else if (f->type == 1) {  // Conditional branch (7-bit relative)
-          int32_t diff = (int32_t)(address - (f->patch_address + 2));
-          int32_t k = diff / 2;
-          if (k < -64 || k > 63) {
-            fprintf(
-                stderr, "Assembler error: branch to '%s' out of range (%ld)\n",
-                f->name, (long)k
-            );
-            status = -1;
-          }
-          op |= (((uint16_t)k & 0x7F) << 3);
-        } else if (f->type == 2) {  // LDI LO8
-          uint8_t k = address & 0xFF;
-          op |= ((k & 0xF0) << 4) | (k & 0x0F);
-        } else if (f->type == 3) {  // LDI HI8
-          uint8_t k = (address >> 8) & 0xFF;
-          op |= ((k & 0xF0) << 4) | (k & 0x0F);
-        } else if (f->type == 4) {  // LDI PM_LO8
-          int32_t rel = (int32_t)(address - (f->patch_address - 4)) / 2;
-          uint8_t k = (uint32_t)rel & 0xFF;
-          op |= ((k & 0xF0) << 4) | (k & 0x0F);
-        } else if (f->type == 5) {  // LDI PM_HI8
-          int32_t rel = (int32_t)(address - (f->patch_address - 6)) / 2;
-          uint8_t k = ((uint32_t)rel >> 8) & 0xFF;
-          op |= ((k & 0xF0) << 4) | (k & 0x0F);
+        if (patch_single_word_fixup(f, address, &page_buf[page_off]) < 0) {
+          status = -1;
         }
-
-        page_buf[page_off] = op & 0xFF;
-        page_buf[page_off + 1] = (op >> 8) & 0xFF;
         page_dirty = true;
       }
 #undef SELECT_PAGE
@@ -240,7 +300,8 @@ static AsmToken next_asm_token(const char** src) {
       (*src)++;
       return t;
     }
-    t.type = ASM_TOK_DIRECTIVE;
+    t.type =
+        (len >= 2 && t.text[1] == 'L') ? ASM_TOK_IDENTIFIER : ASM_TOK_DIRECTIVE;
     return t;
   }
   if (isalpha((unsigned char)**src) || **src == '_') {
@@ -375,11 +436,19 @@ void dasm_cleanup(void) {
 void dasm_init(void) {
   dasm_pc = 0;
   dasm_base = 0;
+  active_page_offset = 0;
+  active_page_buf = NULL;
   dasm_oom = false;
+  dasm_local_err = false;
   dasm_cleanup();
 }
 
 void dasm_set_base(uint32_t base_byte_addr) { dasm_base = base_byte_addr; }
+
+void dasm_set_active_page(uint32_t page_byte_offset, uint8_t* page_buf) {
+  active_page_offset = page_byte_offset & ~511U;
+  active_page_buf = page_buf;
+}
 
 typedef struct {
   const char* name;
@@ -519,10 +588,16 @@ static int dasm_emit_line(const char* asm_line, uint32_t* out_inst) {
 
     if (t.type == ASM_TOK_LABEL) {
       dasm_add_symbol(t.text, dasm_pc);
+      if (is_local_label(t.text)) {
+        resolve_local_label_fixups(t.text, dasm_pc);
+      }
       continue;
     }
 
     if (t.type == ASM_TOK_DIRECTIVE) {
+      if (strcmp(t.text, ".global") == 0) {
+        dasm_flush_locals();
+      }
       while (*s != '\n' && *s != '\0') s++;
       continue;
     }
@@ -1025,6 +1100,10 @@ int dasm_emit(const char* asm_line, uint32_t* out_inst) {
   int len = dasm_emit_line(asm_line, out_inst);
   if (dasm_oom) {
     fprintf(stderr, "Assembler error: out of memory\n");
+    return -1;
+  }
+  if (dasm_local_err) {
+    dasm_local_err = false;
     return -1;
   }
   return len;
