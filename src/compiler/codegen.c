@@ -11,6 +11,7 @@
 typedef struct Symbol {
   char* name;
   int offset;
+  int scope_depth;
   TypeInfo* type;
   struct Symbol* next;
 } Symbol;
@@ -45,6 +46,7 @@ typedef struct {
   GlobalInit* global_inits;
   StructDef* structs;
   int stack_offset;
+  int scope_depth;
   uint16_t next_global_addr;
   int label_count;
   char* current_func_end_label;
@@ -127,14 +129,32 @@ static Member* find_member(StructDef* sd, char* name) {
   return NULL;
 }
 
-static void push_symbol(char* name, int offset, TypeInfo* type) {
+static void push_symbol(char* name, int offset, TypeInfo* type, uint16_t line) {
+  for (Symbol* cur = state.symbols;
+       cur != NULL && cur->scope_depth == state.scope_depth; cur = cur->next) {
+    if (strcmp(cur->name, name) == 0) {
+      compiler_error(
+          "Codegen error at line %d: duplicate local variable '%s'\n", line,
+          name
+      );
+    }
+  }
   Symbol* s = (Symbol*)malloc(sizeof(Symbol));
   if (!s) compiler_error("Error: Out of memory\n");
   s->name = intern_string(name);
   s->offset = offset;
+  s->scope_depth = state.scope_depth;
   s->type = type;
   s->next = state.symbols;
   state.symbols = s;
+}
+
+static void pop_symbols_until(Symbol* mark) {
+  while (state.symbols != mark && state.symbols != NULL) {
+    Symbol* next = state.symbols->next;
+    free(state.symbols);
+    state.symbols = next;
+  }
 }
 
 static Symbol* find_symbol(char* name) {
@@ -147,13 +167,8 @@ static Symbol* find_symbol(char* name) {
 }
 
 static void clear_symbols() {
-  Symbol* s = state.symbols;
-  while (s) {
-    Symbol* next = s->next;
-    free(s);
-    s = next;
-  }
-  state.symbols = NULL;
+  pop_symbols_until(NULL);
+  state.scope_depth = 0;
 }
 
 static Symbol* find_global(char* name) {
@@ -241,35 +256,50 @@ static void visit_program(ASTNode* node) {
   }
 }
 
-static int calculate_stack_size(ASTNode* node) {
-  if (!node) return 0;
-  int size = 0;
-  if (node->type == AST_VAR_DECL) {
-    size = get_type_size(node->as.decl.var_type, node->line);
+static void compute_stack_peak(ASTNode* node, int* cur, int* peak) {
+  if (!node) return;
+  switch (node->type) {
+    case AST_VAR_DECL:
+      *cur += get_type_size(node->as.decl.var_type, node->line);
+      if (*cur > *peak) *peak = *cur;
+      break;
+    case AST_BLOCK: {
+      int saved = *cur;
+      for (ASTNode* c = node->first_child; c != NULL; c = c->next_sibling) {
+        compute_stack_peak(c, cur, peak);
+      }
+      *cur = saved;
+      break;
+    }
+    case AST_IF: {
+      int saved = *cur;
+      compute_stack_peak(node->as.if_stmt.then_branch, cur, peak);
+      *cur = saved;
+      compute_stack_peak(node->as.if_stmt.else_branch, cur, peak);
+      *cur = saved;
+      break;
+    }
+    case AST_WHILE: {
+      int saved = *cur;
+      compute_stack_peak(node->as.loop.body, cur, peak);
+      *cur = saved;
+      break;
+    }
+    case AST_FOR: {
+      int saved = *cur;
+      if (node->as.loop.init && node->as.loop.init->type == AST_VAR_DECL) {
+        compute_stack_peak(node->as.loop.init, cur, peak);
+      }
+      compute_stack_peak(node->as.loop.body, cur, peak);
+      *cur = saved;
+      break;
+    }
+    default:
+      break;
   }
-
-  ASTNode* child = node->first_child;
-  while (child) {
-    size += calculate_stack_size(child);
-    child = child->next_sibling;
-  }
-
-  if (node->type == AST_FUNC_DECL && node->as.decl.body)
-    size += calculate_stack_size(node->as.decl.body);
-  if (node->type == AST_IF) {
-    if (node->as.if_stmt.then_branch)
-      size += calculate_stack_size(node->as.if_stmt.then_branch);
-    if (node->as.if_stmt.else_branch)
-      size += calculate_stack_size(node->as.if_stmt.else_branch);
-  }
-  if ((node->type == AST_WHILE || node->type == AST_FOR) && node->as.loop.body)
-    size += calculate_stack_size(node->as.loop.body);
-  if (node->type == AST_FOR && node->as.loop.init &&
-      node->as.loop.init->type == AST_VAR_DECL)
-    size += calculate_stack_size(node->as.loop.init);
-
-  return size;
 }
+
+static void visit_block_contents(ASTNode* node);
 
 #define AVR128DB28_NUM_VECTORS 42
 
@@ -304,13 +334,22 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
     state.defined_vectors |= (1ULL << isr_vec);
   }
 
-  int total_stack = calculate_stack_size(node->as.decl.body);
-
-  ASTNode* child = node->first_child;
-  while (child) {
-    total_stack += calculate_stack_size(child);
-    child = child->next_sibling;
+  int cur_stack = 0;
+  int total_stack = 0;
+  for (ASTNode* child = node->first_child; child != NULL;
+       child = child->next_sibling) {
+    if (child->as.decl.var_type &&
+        child->as.decl.var_type->base == TYPE_STRUCT) {
+      compiler_error(
+          "Codegen error at line %d: struct parameters must be passed by "
+          "pointer\n",
+          child->line
+      );
+    }
+    cur_stack += get_type_size(child->as.decl.var_type, child->line);
   }
+  total_stack = cur_stack;
+  compute_stack_peak(node->as.decl.body, &cur_stack, &total_stack);
 
   if (total_stack > 16384) {
     compiler_error(
@@ -355,19 +394,22 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
     EMIT("    in r29, 0x3E\n");
   }
 
-  // Load parameters into stack frame
+  // Load parameters into stack frame (outer function scope = depth 1)
+  state.scope_depth = 1;
   ASTNode* param = node->first_child;
   int arg_idx = 0;
   while (param) {
     int reg = 24 - (arg_idx * 2);
-    int size = 1;
-    if (param->as.decl.var_type &&
-        (param->as.decl.var_type->base == TYPE_UINT16 ||
-         param->as.decl.var_type->base == TYPE_INT ||
-         param->as.decl.var_type->base == TYPE_POINTER))
-      size = 2;
+    if (reg < 8) {
+      compiler_error(
+          "Codegen error at line %d: Too many parameters for %s\n", param->line,
+          node->as.decl.name
+      );
+    }
+    int size = get_type_size(param->as.decl.var_type, param->line);
     push_symbol(
-        param->as.decl.name, state.stack_offset, param->as.decl.var_type
+        param->as.decl.name, state.stack_offset, param->as.decl.var_type,
+        param->line
     );
     if (size == 1) {
       EMIT("    std Y+%d, r%d\n", state.stack_offset, reg);
@@ -380,10 +422,12 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
     param = param->next_sibling;
   }
 
-  // Body
+  // Body shares scope_depth 1 with parameters so redeclaring a parameter name
+  // at top level is caught, while inner `{ ... }` blocks enter scope_depth >= 2
   if (node->as.decl.body) {
-    visit(node->as.decl.body);
+    visit_block_contents(node->as.decl.body);
   }
+  clear_symbols();
 
   // Epilogue
   EMIT("%s:\n", end_label);
@@ -625,7 +669,9 @@ static void visit_var_decl(ASTNode* node) {
 
   int size = get_type_size(node->as.decl.var_type, node->line);
 
-  push_symbol(node->as.decl.name, state.stack_offset, node->as.decl.var_type);
+  push_symbol(
+      node->as.decl.name, state.stack_offset, node->as.decl.var_type, node->line
+  );
   state.stack_offset += size;
 
   if (node->first_child) {
@@ -1013,6 +1059,10 @@ static void visit_while(ASTNode* node) {
 }
 
 static void visit_for(ASTNode* node) {
+  Symbol* saved_symbols = state.symbols;
+  int saved_stack_offset = state.stack_offset;
+  state.scope_depth++;
+
   if (node->as.loop.init) visit(node->as.loop.init);
 
   int l_start = next_label();
@@ -1031,6 +1081,10 @@ static void visit_for(ASTNode* node) {
 
   EMIT("    rjmp .L%d\n", l_start);
   EMIT(".L%d:\n", l_end);
+
+  pop_symbols_until(saved_symbols);
+  state.stack_offset = saved_stack_offset;
+  state.scope_depth--;
 }
 
 static void emit_scale_reg_pair(int reg_lo, int stride) {
@@ -1241,12 +1295,22 @@ static void visit_binary_op(ASTNode* node) {
   }
 }
 
-static void visit_block(ASTNode* node) {
+static void visit_block_contents(ASTNode* node) {
   ASTNode* child = node->first_child;
   while (child) {
     visit(child);
     child = child->next_sibling;
   }
+}
+
+static void visit_block(ASTNode* node) {
+  Symbol* saved_symbols = state.symbols;
+  int saved_stack_offset = state.stack_offset;
+  state.scope_depth++;
+  visit_block_contents(node);
+  pop_symbols_until(saved_symbols);
+  state.stack_offset = saved_stack_offset;
+  state.scope_depth--;
 }
 
 static void visit_number(ASTNode* node) {

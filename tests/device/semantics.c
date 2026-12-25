@@ -153,13 +153,10 @@ uint16_t sum_u16(uint16_t arr[], uint8_t n) {
   return s;
 }
 
-void test_arrays_and_ptrs(void) {
-  uint16_t loc[4];
-  struct Pair items[3];
-  uint8_t ring[8];
+void test_ptr_arith(void) {
   int* p = g_p1;
+  struct Pair items[3];
   struct Pair* sp = items;
-  uint8_t head = 6;
 
   check(
       'n',
@@ -174,6 +171,20 @@ void test_arrays_and_ptrs(void) {
           (p - g_nums) == 3,
       *p
   );
+
+  items[0].tag = 1;
+  items[0].val = 0x1111;
+  items[2].tag = 9;
+  items[2].val = 0x4321;
+  sp++;
+  sp++;
+  check('r', (*sp).tag == 9 && (*sp).val == 0x4321, (*sp).val);
+}
+
+void test_arrays(void) {
+  uint16_t loc[4];
+  uint8_t ring[8];
+  uint8_t head = 6;
 
   loc[0] = 1000;
   loc[1] = 2000;
@@ -190,14 +201,6 @@ void test_arrays_and_ptrs(void) {
       g_big.pad[69]
   );
 
-  items[0].tag = 1;
-  items[0].val = 0x1111;
-  items[2].tag = 9;
-  items[2].val = 0x4321;
-  sp++;
-  sp++;
-  check('r', (*sp).tag == 9 && (*sp).val == 0x4321, (*sp).val);
-
   for (uint8_t k = 0; k < 4; k++) {
     ring[head] = 10 + k;
     head = (head + 1) & 7;
@@ -209,6 +212,30 @@ void test_arrays_and_ptrs(void) {
   );
 }
 
+void test_block_scopes(void) {
+  int x = 0x1230;
+  int inner_seen = 0;
+  {
+    uint8_t x = 0x50;
+    uint8_t tmp1[40];
+    tmp1[39] = 1;
+    x = x + tmp1[39];
+    inner_seen = x;
+  }
+  {
+    uint8_t tmp2[40];
+    tmp2[39] = 2;
+    inner_seen = inner_seen + tmp2[39];
+  }
+  for (uint8_t i = 0; i < 3; i++) {
+    x++;
+  }
+  for (uint8_t i = 0; i < 4; i++) {
+    x++;
+  }
+  check('t', inner_seen == 0x53 && x == 0x1237, x);
+}
+
 int main(void) {
   uinit();
   uputc('\r');
@@ -217,7 +244,9 @@ int main(void) {
   test_casts_and_u8();
   test_large_offsets();
   test_preprocessor();
-  test_arrays_and_ptrs();
+  test_ptr_arith();
+  test_arrays();
+  test_block_scopes();
   uputc(']');
   if (fails == 0) {
     uputc('O');

@@ -713,6 +713,80 @@ int test_codegen_arrays_and_ptr_arith() {
   return 0;
 }
 
+int test_codegen_block_scoping() {
+  // Two sibling 40-byte arrays + two consecutive `for (uint8_t i = ...)` loops
+  // + inner variable shadowing outer `int x` with `uint8_t x`:
+  // Total stack frame must reuse slots -> 2 (x) + max(40, 40, 1, 1, 1) = 42 B!
+  const char* source =
+      "int main(void) {\n"
+      "  int x = 0x1234;\n"
+      "  { uint8_t buf1[40]; buf1[0] = 1; }\n"
+      "  { uint8_t buf2[40]; buf2[0] = 2; }\n"
+      "  {\n"
+      "    uint8_t x = 0x55;\n"
+      "    x++;\n"
+      "  }\n"
+      "  for (uint8_t i = 0; i < 3; i++) { x++; }\n"
+      "  for (uint8_t i = 0; i < 2; i++) { x++; }\n"
+      "  return x;\n"
+      "}\n";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  // Frame size is 42 (sbiw r28, 42) rather than 2 + 40 + 40 + 1 + 1 + 1 = 85!
+  // And final `return x` loads 2-byte outer `x` from Y+1..Y+2.
+  const char* required[] = {
+      "    sbiw r28, 42\n",
+      "    ldd r24, Y+1\n    ldd r25, Y+2\n    rjmp .L_end_main\n",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(
+          stderr, "FAIL: test_codegen_block_scoping: missing '%s' in:\n%s\n",
+          required[i], buffer
+      );
+      ast_free_node(ast);
+      return 1;
+    }
+  }
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+
+  // Also verify duplicate declaration in the SAME scope is rejected
+  const char* dup_src = "int main(int a) { int a = 1; return a; }\n";
+  test_src = dup_src;
+  ASTNode* dup_ast = parse_program(test_getchar);
+  jmp_buf err_buf;
+  compiler_set_error_buf(&err_buf);
+  int caught_dup = 0;
+  if (setjmp(err_buf) != 0) {
+    caught_dup = 1;
+    codegen_cleanup();
+    parser_cleanup();
+    ast_free_all();
+    ast_free_string_pool();
+  } else {
+    codegen(dup_ast);
+  }
+  compiler_set_error_buf(NULL);
+  if (!caught_dup) {
+    fprintf(stderr, "FAIL: expected error on duplicate local in same scope\n");
+    return 1;
+  }
+
+  printf("PASS: test_codegen_block_scoping\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -730,5 +804,6 @@ int main() {
   failed += test_codegen_void_ptr_param();
   failed += test_codegen_large_offsets();
   failed += test_codegen_arrays_and_ptr_arith();
+  failed += test_codegen_block_scoping();
   return failed > 0 ? 1 : 0;
 }
