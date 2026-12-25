@@ -93,6 +93,12 @@ static void visit_struct_decl(ASTNode* node) {
       element_size = 2;
 
     offset += element_size * mem_node->as.decl.array_size;
+    if (offset > 16384) {
+      compiler_error(
+          "Codegen error at line %d: struct '%s' too large\n", node->line,
+          sd->name
+      );
+    }
     m->next = sd->members;
     sd->members = m;
 
@@ -207,6 +213,22 @@ static int get_type_size(TypeInfo* t, uint16_t line) {
 
 static int next_label() { return state.label_count++; }
 
+// Adds signed 16-bit delta to register pair r(reg_lo):r(reg_lo+1) (Y=28, Z=30).
+// Uses single-word adiw/sbiw when within 6-bit [0..63] range, otherwise 16-bit
+// subi/sbci with two's-complement negation.
+static void emit_add_word_reg(int reg_lo, int delta) {
+  if (delta == 0) return;
+  if (delta > 0 && delta <= 63) {
+    EMIT("    adiw r%d, %d\n", reg_lo, delta);
+  } else if (delta < 0 && delta >= -63) {
+    EMIT("    sbiw r%d, %d\n", reg_lo, -delta);
+  } else {
+    uint16_t sub = (uint16_t)(-(int32_t)delta);
+    EMIT("    subi r%d, 0x%02X\n", reg_lo, sub & 0xFF);
+    EMIT("    sbci r%d, 0x%02X\n", reg_lo + 1, (sub >> 8) & 0xFF);
+  }
+}
+
 static void visit(ASTNode* node);
 
 static void visit_program(ASTNode* node) {
@@ -288,6 +310,13 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
     child = child->next_sibling;
   }
 
+  if (total_stack > 16384) {
+    compiler_error(
+        "Codegen error at line %d: stack frame size (%d) exceeds SRAM\n",
+        node->line, total_stack
+    );
+  }
+
   state.stack_offset = 1;
   char end_label[64];
   snprintf(end_label, sizeof(end_label), "L_end_%s", node->as.decl.name);
@@ -316,7 +345,7 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
   if (total_stack > 0) {
     EMIT("    in r28, 0x3D ; SPL\n");
     EMIT("    in r29, 0x3E ; SPH\n");
-    EMIT("    sbiw r28, %d\n", total_stack);
+    emit_add_word_reg(28, -total_stack);
     EMIT("    out 0x3D, r28\n");
     EMIT("    out 0x3E, r29\n");
   } else {
@@ -357,7 +386,7 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
   // Epilogue
   EMIT("%s:\n", end_label);
   if (total_stack > 0) {
-    EMIT("    adiw r28, %d\n", total_stack);
+    emit_add_word_reg(28, total_stack);
     EMIT("    out 0x3D, r28\n");
     EMIT("    out 0x3E, r29\n");
   }
@@ -536,12 +565,24 @@ static void visit_var_access(ASTNode* node) {
   Symbol* s = find_symbol(node->as.var.name);
   if (s) {
     int size = get_type_size(s->type, node->line);
-    if (size == 1) {
-      EMIT("    ldd r24, Y+%d\n", s->offset);
-      EMIT("    clr r25\n");
+    if (s->offset + size - 1 <= 63) {
+      if (size == 1) {
+        EMIT("    ldd r24, Y+%d\n", s->offset);
+        EMIT("    clr r25\n");
+      } else {
+        EMIT("    ldd r24, Y+%d\n", s->offset);
+        EMIT("    ldd r25, Y+%d\n", s->offset + 1);
+      }
     } else {
-      EMIT("    ldd r24, Y+%d\n", s->offset);
-      EMIT("    ldd r25, Y+%d\n", s->offset + 1);
+      EMIT("    movw r30, r28\n");
+      emit_add_word_reg(30, s->offset);
+      if (size == 1) {
+        EMIT("    ld r24, Z\n");
+        EMIT("    clr r25\n");
+      } else {
+        EMIT("    ld r24, Z\n");
+        EMIT("    ldd r25, Z+1\n");
+      }
     }
     return;
   }
@@ -675,7 +716,7 @@ static void visit_lvalue(ASTNode* node) {
     Symbol* s = find_symbol(node->as.var.name);
     if (s) {
       EMIT("    movw r30, r28\n");
-      if (s->offset > 0) EMIT("    adiw r30, %d\n", s->offset);
+      emit_add_word_reg(30, s->offset);
     } else {
       Symbol* g = find_global(node->as.var.name);
       if (g) {
@@ -699,7 +740,7 @@ static void visit_lvalue(ASTNode* node) {
       if (sd) {
         Member* m = find_member(sd, node->as.member.member_name);
         if (m && m->offset > 0) {
-          EMIT("    adiw r30, %d\n", m->offset);
+          emit_add_word_reg(30, m->offset);
         }
       }
     }

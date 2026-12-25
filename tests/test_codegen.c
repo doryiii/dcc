@@ -600,6 +600,57 @@ int test_codegen_void_ptr_param() {
   return 0;
 }
 
+int test_codegen_large_offsets() {
+  const char* source =
+      "struct Big {\n"
+      "  uint8_t pad[70];\n"
+      "  uint16_t tail;\n"
+      "};\n"
+      "int main(void) {\n"
+      "  struct Big b;\n"
+      "  int after = 0x1234;\n"
+      "  b.tail = 0xABCD;\n"
+      "  return b.tail + after;\n"
+      "}\n";
+  test_src = source;
+  ASTNode* ast = parse_program(test_getchar);
+
+  char buffer[16384];
+  out_file = fmemopen(buffer, sizeof(buffer), "w");
+  codegen_set_emit_cb(file_emit_cb);
+  codegen(ast);
+  fclose(out_file);
+  out_file = NULL;
+
+  // Big is 72 B + after is 2 B = 74 B frame (0x4A); +74 -> subi 0xB6, sbci 0xFF
+  // tail is at member offset +70 (+0x46 -> subi r30, 0xBA; sbci r31, 0xFF)
+  // after is at Y+73 (+0x49 -> subi r30, 0xB7; sbci r31, 0xFF)
+  const char* required[] = {
+      "    subi r28, 0x4A\n    sbci r29, 0x00\n",
+      "    subi r30, 0xBA\n    sbci r31, 0xFF\n",
+      "    movw r30, r28\n    subi r30, 0xB7\n    sbci r31, 0xFF\n"
+      "    ld r24, Z\n    ldd r25, Z+1\n",
+      "    subi r28, 0xB6\n    sbci r29, 0xFF\n",
+  };
+  for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+    if (strstr(buffer, required[i]) == NULL) {
+      fprintf(
+          stderr, "FAIL: test_codegen_large_offsets: missing '%s' in:\n%s\n",
+          required[i], buffer
+      );
+      ast_free_node(ast);
+      return 1;
+    }
+  }
+
+  ast_free_node(ast);
+  codegen_cleanup();
+  parser_cleanup();
+  ast_free_string_pool();
+  printf("PASS: test_codegen_large_offsets\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -615,5 +666,6 @@ int main() {
   failed += test_codegen_casts();
   failed += test_codegen_uint8_exprs();
   failed += test_codegen_void_ptr_param();
+  failed += test_codegen_large_offsets();
   return failed > 0 ? 1 : 0;
 }
