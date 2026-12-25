@@ -20,9 +20,10 @@ int test_parser_led_blink() {
   const char* source =
       "struct PORT_struct {\n"
       "  uint8_t DIR;\n"
+      "  uint8_t DIRSET;\n"
       "};\n"
       "int main(void) {\n"
-      "  PORTC.DIRSET = 1 << 2;\n"
+      "  (*(struct PORT_struct*)0x0440).DIRSET = 1 << 2;\n"
       "  while (1) {\n"
       "    for (uint16_t i=0; i<10000; i++);\n"
       "  }\n"

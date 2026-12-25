@@ -228,6 +228,34 @@ static int get_type_size(TypeInfo* t, uint16_t line) {
   return 1;
 }
 
+// Byte width of a value moved through r24:r25. Untyped expressions (e.g.
+// `*(x + 1)` on a plain int) default to 1 byte.
+static int scalar_size(TypeInfo* t, uint16_t line) {
+  if (!t) return 1;
+  switch (t->base) {
+    case TYPE_INT:
+    case TYPE_UINT16:
+    case TYPE_POINTER:
+      return 2;
+    case TYPE_VOID:
+      compiler_error(
+          "Codegen error at line %d: cannot dereference void*\n", line
+      );
+    case TYPE_STRUCT:
+      compiler_error(
+          "Codegen error at line %d: struct values cannot be copied; use "
+          "members or pointers\n",
+          line
+      );
+    case TYPE_ARRAY:
+      compiler_error(
+          "Codegen error at line %d: array type is not assignable\n", line
+      );
+    default:
+      return 1;
+  }
+}
+
 static int next_label() { return state.label_count++; }
 
 // Adds signed 16-bit delta to register pair r(reg_lo):r(reg_lo+1) (Y=28, Z=30).
@@ -332,6 +360,14 @@ __attribute__((noinline)) static void visit_func_decl(ASTNode* node) {
       );
     }
     state.defined_vectors |= (1ULL << isr_vec);
+  }
+
+  if (node->as.decl.var_type && node->as.decl.var_type->base == TYPE_STRUCT) {
+    compiler_error(
+        "Codegen error at line %d: functions cannot return a struct by "
+        "value\n",
+        node->line
+    );
   }
 
   int cur_stack = 0;
@@ -687,7 +723,7 @@ static void visit_var_access(ASTNode* node) {
       emit_add_word_reg(24, s->offset);
       return;
     }
-    int size = get_type_size(s->type, node->line);
+    int size = scalar_size(s->type, node->line);
     if (s->offset + size - 1 <= 63) {
       if (size == 1) {
         EMIT("    ldd r24, Y+%d\n", s->offset);
@@ -723,7 +759,7 @@ static void visit_var_access(ASTNode* node) {
     EMIT("    ldi r25, 0x%02X\n", (g->offset >> 8) & 0xFF);
     return;
   }
-  int size = get_type_size(g->type, node->line);
+  int size = scalar_size(g->type, node->line);
   if (size == 1) {
     EMIT("    lds r24, 0x%04X\n", g->offset);
     EMIT("    clr r25\n");
@@ -748,8 +784,6 @@ static TypeInfo* get_expr_type(ASTNode* node) {
     case AST_MEMBER_ACCESS: {
       TypeInfo* t = get_expr_type(node->as.member.expr);
       if (t) {
-        if (t->base == TYPE_POINTER)
-          t = t->ptr_to;  // Handle ptr->member (though we only have . for now)
         if (t->base == TYPE_STRUCT) {
           StructDef* sd = find_struct(t->struct_name);
           if (sd) {
@@ -766,8 +800,6 @@ static TypeInfo* get_expr_type(ASTNode* node) {
         if (t && (t->base == TYPE_POINTER || t->base == TYPE_ARRAY)) {
           return t->ptr_to;
         }
-        if (t && t->base == TYPE_STRUCT)
-          return t;  // Lenient handling for the user's specific syntax
       }
       if (node->as.single_expr.op == TOK_INC ||
           node->as.single_expr.op == TOK_DEC) {
@@ -868,13 +900,14 @@ static void visit_lvalue(ASTNode* node) {
       emit_add_word_reg(30, s->offset);
     } else {
       Symbol* g = find_global(node->as.var.name);
-      if (g) {
-        EMIT("    ldi r30, 0x%02X\n", g->offset & 0xFF);
-        EMIT("    ldi r31, 0x%02X\n", (g->offset >> 8) & 0xFF);
-      } else {
-        EMIT("    ldi r30, lo8(%s)\n", node->as.var.name);
-        EMIT("    ldi r31, hi8(%s)\n", node->as.var.name);
+      if (!g) {
+        compiler_error(
+            "Codegen error at line %d: variable %s not found\n", node->line,
+            node->as.var.name
+        );
       }
+      EMIT("    ldi r30, 0x%02X\n", g->offset & 0xFF);
+      EMIT("    ldi r31, 0x%02X\n", (g->offset >> 8) & 0xFF);
     }
   } else if (
       node->type == AST_UNARY_OP && node->as.single_expr.op == TOK_STAR
@@ -883,16 +916,27 @@ static void visit_lvalue(ASTNode* node) {
     EMIT("    movw r30, r24\n");
   } else if (node->type == AST_MEMBER_ACCESS) {
     TypeInfo* t = get_expr_type(node->as.member.expr);
-    visit_lvalue(node->as.member.expr);  // Get base address in Z
-    if (t && t->base == TYPE_STRUCT) {
-      StructDef* sd = find_struct(t->struct_name);
-      if (sd) {
-        Member* m = find_member(sd, node->as.member.member_name);
-        if (m && m->offset > 0) {
-          emit_add_word_reg(30, m->offset);
-        }
-      }
+    if (!t || t->base != TYPE_STRUCT) {
+      compiler_error(
+          "Codegen error at line %d: member '%s' of non-struct (use "
+          "(*p).%s for pointers)\n",
+          node->line, node->as.member.member_name, node->as.member.member_name
+      );
     }
+    StructDef* sd = find_struct(t->struct_name);
+    Member* m = sd ? find_member(sd, node->as.member.member_name) : NULL;
+    if (!m) {
+      compiler_error(
+          "Codegen error at line %d: struct %s has no member '%s'\n",
+          node->line, t->struct_name, node->as.member.member_name
+      );
+    }
+    visit_lvalue(node->as.member.expr);  // Get base address in Z
+    emit_add_word_reg(30, m->offset);
+  } else {
+    compiler_error(
+        "Codegen error at line %d: expression is not assignable\n", node->line
+    );
   }
 }
 
@@ -906,22 +950,7 @@ static void visit_assign(ASTNode* node) {
   EMIT("    pop r25\n");
   EMIT("    pop r24\n");
 
-  TypeInfo* t = get_expr_type(node->as.binary.left);
-  if (t && t->base == TYPE_VOID) {
-    compiler_error(
-        "Codegen error at line %d: cannot dereference void*\n", node->line
-    );
-  }
-  if (t && t->base == TYPE_ARRAY) {
-    compiler_error(
-        "Codegen error at line %d: array type is not assignable\n", node->line
-    );
-  }
-  int size = 1;
-  if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
-            t->base == TYPE_POINTER))
-    size = 2;
-
+  int size = scalar_size(get_expr_type(node->as.binary.left), node->line);
   if (size == 1) {
     EMIT("    st Z, r24\n");
     EMIT("    clr r25\n");
@@ -935,16 +964,7 @@ static void visit_unary_op(ASTNode* node) {
   if (node->as.single_expr.op == TOK_STAR) {
     visit(node->as.single_expr.expr);  // address in r24:r25
     EMIT("    movw r30, r24\n");
-    TypeInfo* t = get_expr_type(node);
-    if (t && t->base == TYPE_VOID) {
-      compiler_error(
-          "Codegen error at line %d: cannot dereference void*\n", node->line
-      );
-    }
-    int size = 1;
-    if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
-              t->base == TYPE_POINTER))
-      size = 2;
+    int size = scalar_size(get_expr_type(node), node->line);
     if (size == 1) {
       EMIT("    ld r24, Z\n");
       EMIT("    clr r25\n");
@@ -966,11 +986,7 @@ static void visit_unary_op(ASTNode* node) {
           node->line
       );
     }
-    int size = 1;
-    if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
-              t->base == TYPE_POINTER))
-      size = 2;
-
+    int size = scalar_size(t, node->line);
     if (size == 1) {
       EMIT("    ld r24, Z\n");
       if (node->as.single_expr.op == TOK_INC)
@@ -1318,6 +1334,13 @@ static void visit_number(ASTNode* node) {
 
 static void visit_return(ASTNode* node) {
   if (node->as.single_expr.expr) {
+    if (state.current_func_return_type &&
+        state.current_func_return_type->base == TYPE_VOID) {
+      compiler_error(
+          "Codegen error at line %d: void function cannot return a value\n",
+          node->line
+      );
+    }
     visit(node->as.single_expr.expr);
     if (state.current_func_return_type &&
         state.current_func_return_type->base == TYPE_UINT8) {
@@ -1407,11 +1430,7 @@ static void visit(ASTNode* node) {
         EMIT("    movw r24, r30\n");
         break;
       }
-      int size = 1;
-      if (t && (t->base == TYPE_UINT16 || t->base == TYPE_INT ||
-                t->base == TYPE_POINTER))
-        size = 2;
-      if (size == 1) {
+      if (scalar_size(t, node->line) == 1) {
         EMIT("    ld r24, Z\n");
         EMIT("    clr r25\n");
       } else {

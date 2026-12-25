@@ -47,7 +47,7 @@ int test_codegen_struct_access() {
   const char* source =
       "struct S { uint8_t a; uint8_t b; };\n"
       "int main(void) {\n"
-      "  (*(struct S) 0x100).b = 5;\n"
+      "  (*(struct S*)0x100).b = 5;\n"
       "}";
   test_src = source;
   ASTNode* ast = parse_program(test_getchar);
@@ -831,7 +831,7 @@ static int expect_asm(
   return 0;
 }
 
-__attribute__((unused)) static int expect_error(
+static int expect_error(
     const char* name, const char* src
 ) {
   static char buf[32768];
@@ -882,6 +882,36 @@ int test_codegen_unsigned_rshift() {
   return 0;
 }
 
+int test_codegen_lvalue_validation() {
+  const char* pair = "struct P { uint8_t a; uint16_t b; };\n";
+  char src[512];
+  const char* bad_bodies[] = {
+      "int main(void) { int a = 1; int b = 2; (a + b) = 1; return 0; }\n",
+      "int main(void) { int* p = &5; return 0; }\n",
+      "int main(void) { undeclared = 1; return 0; }\n",
+      "struct P g; int main(void) { g.typo = 1; return 0; }\n",
+      "int main(void) { struct P* q; q.b = 5; return 0; }\n",
+      "struct P x; struct P y; int main(void) { x = y; return 0; }\n",
+      "struct P x; int main(void) { struct P* q = &x; *q = *q; return 0; }\n",
+      "struct P x; struct P f(void) { return x; }\n",
+      "void f(void) { return 1; }\n",
+  };
+  for (size_t i = 0; i < sizeof(bad_bodies) / sizeof(*bad_bodies); i++) {
+    snprintf(src, sizeof(src), "%s%s", pair, bad_bodies[i]);
+    EXPECT_ERROR("lvalue_validation", src);
+  }
+  // Valid member writes through (*p) and on globals still compile.
+  EXPECT_ASM(
+      "lvalue_validation",
+      "struct P { uint8_t a; uint16_t b; };\n"
+      "struct P g;\n"
+      "int main(void) { struct P* q = &g; (*q).b = 5; g.b = 6; return 0; }\n",
+      "    adiw r30, 1\n"
+  );
+  printf("PASS: test_codegen_lvalue_validation\n");
+  return 0;
+}
+
 int main() {
   int failed = 0;
   failed += test_codegen_main_return();
@@ -901,5 +931,6 @@ int main() {
   failed += test_codegen_arrays_and_ptr_arith();
   failed += test_codegen_block_scoping();
   failed += test_codegen_unsigned_rshift();
+  failed += test_codegen_lvalue_validation();
   return failed > 0 ? 1 : 0;
 }
